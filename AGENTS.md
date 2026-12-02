@@ -63,6 +63,8 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - Every `daily_logs` write sets `updated_at = now()` explicitly (brief cache depends on it; there is no trigger).
 - Cookie-authenticated mutations (POST/PUT/PATCH/DELETE) must also pass a same-origin check (`Origin` or `Sec-Fetch-Site`) as CSRF defense beyond SameSite=Lax. Bearer requests are exempt.
 - Unknown `/api/*` paths return ApiError JSON 404 (catch-all route, M3).
+- Apple Shortcuts must send "Request Body: JSON" (`Content-Type: application/json`); form bodies get 415. Document this in the M3 Shortcut setup notes.
+- Brief cache comparison (M3): compare canonical JSON (sorted keys, after a JSON round-trip) of fresh vs stored WindowStats; the rounding helper normalizes `-0` to `0`.
 
 ## LLM rules
 - Build payloads only from `lib/ai/sanitize.ts` output: no UUIDs, user_id, clinic_name, names, phones, emails, or addresses.
@@ -79,6 +81,8 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - Tap targets ≥ 48px. Bottom nav: Today, Timeline, Briefs, Settings.
 - Pages/layouts that read the DB re-check the session themselves (shared `requirePageUser()` helper that redirects to /login); never rely on proxy alone.
 - Post-login redirects use `safeNextPath()` from `lib/auth/redirect.ts` only.
+- M4: production session cookie becomes `__Host-pmos_session` (Secure, Path=/, no Domain); verify the E2E browser keeps it on http://localhost.
+- M4: push subscribe rejects endpoints whose host is loopback, private, or link-local (or allowlist known push services) before any web-push call.
 
 ## Scope guard (V1)
 No pgvector, RAG, CV/OCR, OAuth providers, Python services, or cycle/ovulation prediction ML.
@@ -87,6 +91,7 @@ No pgvector, RAG, CV/OCR, OAuth providers, Python services, or cycle/ovulation p
 - Session: HMAC-SHA256 signed cookie; HttpOnly, SameSite=Lax, Secure in production; 30-day expiry; constant-time compares.
 - Login: constant-time passcode compare + ~400 ms fixed delay on failure. No DB lockout in V1; recommend APP_PASSCODE ≥ 8 chars.
 - Never commit `.env.local` or any secret. Add every new env var to `.env.example` in the same change.
+- Placeholder APP_PASSCODE / SESSION_SECRET values are rejected at runtime. Any gate, E2E, or QA run needs a real `.env.local` (SESSION_SECRET ≥ 32 chars).
 
 ## Tests
 - Never skip, delete, or loosen an assertion to pass a gate. Fix the code or report FAIL.

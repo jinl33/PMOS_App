@@ -1,0 +1,2 @@
+# Migration checksums hash raw bytes: keep SQL line endings stable across OSes.
+*.sql text eol=lf

@@ -325,7 +325,7 @@ export const WindowStatsSchema = z.object({
     /**
      * Per-logged-day rate difference: (second.count / second.daysLogged) −
      * (first.count / first.daysLogged), rounded to 2 decimals (round half away
-     * from zero). null when either half has 0 logged days.
+     * from zero; -0 normalized to 0). null when either half has 0 logged days.
      */
     rateDelta: z.object({
       coldHandsFeet: z.number().nullable(),
@@ -577,7 +577,8 @@ export type ClinicBriefRequest = z.infer<typeof ClinicBriefRequestSchema>;
  * reused only when ALL hold: forceRegenerate is not true; no daily_logs row in
  * the window has updated_at > brief created_at; and freshly recomputed
  * WindowStats deep-equal the stored computedStats (this catches regimen edits,
- * since regimens have no updated_at).
+ * since regimens have no updated_at). Compare canonical JSON (sorted keys, after a
+ * JSON round-trip), never object identity or raw strings: JSONB reorders keys.
  * Clinic briefs: contentMd = deterministic Markdown header (from WindowStats) + LLM narrative.
  */
 export const BriefSchema = z.object({

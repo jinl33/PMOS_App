@@ -252,7 +252,7 @@ obgyn_visit (OB/GYN View): Focus on exact pill discontinuation date (if logged),
 6. REST API Surface
 All /api/* routes (except /api/auth/login and /api/health) require a valid signed session cookie and resolve userId via getCurrentUserId(). proxy.ts (Next.js 16 name for middleware) performs a first check, and every route handler re-checks auth itself (defense in depth; never rely on proxy alone).
 
-Apple Shortcuts bearer auth: when SHORTCUT_API_TOKEN is configured (minimum 32 characters; shorter or empty values disable bearer auth), `Authorization: Bearer <SHORTCUT_API_TOKEN>` is accepted as an alternative to the session cookie ONLY on PUT /api/logs/:date, POST /api/parse-note, and POST /api/logs/quick. Bearer requests resolve to DEFAULT_USER_ID. Comparison is constant-time. Every other route rejects bearer-only requests with 401.
+Apple Shortcuts bearer auth: when SHORTCUT_API_TOKEN is configured (minimum 32 characters; shorter or empty values disable bearer auth), `Authorization: Bearer <SHORTCUT_API_TOKEN>` is accepted as an alternative to the session cookie ONLY on PUT /api/logs/:date, POST /api/parse-note, and POST /api/logs/quick. Bearer requests resolve to DEFAULT_USER_ID. Comparison is constant-time. Every other route rejects bearer-only requests with 401. Shortcut requests must send a JSON body (`Content-Type: application/json`, "Request Body: JSON" in Apple Shortcuts); other content types get 415.
 
 Method & Route	Purpose
 POST /api/auth/login	Validate APP_PASSCODE (constant-time compare, ~400 ms fixed delay on failure), set HttpOnly signed session cookie

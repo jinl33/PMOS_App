@@ -10,6 +10,10 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   cacheComponents: true,
+  experimental: {
+    // proxy.ts makes Next buffer request bodies; cap it near our 64 KB JSON limit (default 10 MB).
+    proxyClientMaxBodySize: "128kb",
+  },
   partialPrefetching: true,
   turbopack: {
     rules: {
