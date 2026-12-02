@@ -30,9 +30,9 @@ Non-Diagnostic Framing: Every AI-generated reflection or clinician brief summari
 2. Tech Stack & V1 → V2 Scaling Boundaries
 Layer	V1 Implementation (Build Now)	V2 Scaling Path (Design For, Do Not Overbuild)
 Frontend	Next.js (App Router, TypeScript, Tailwind CSS) mobile-first PWA (app/manifest.ts, Service Worker, optional Web Push)	Capacitor wrapper only if App Store / Apple HealthKit sync is later needed
-Database	PostgreSQL (Supabase free tier or local Docker Postgres) + Drizzle ORM (or SQL migrations)	Every table includes user_id UUID NOT NULL so enabling Supabase Auth + RLS requires zero schema rewrite
-Authentication	Single-user PIN/passcode gate (APP_PASSCODE) issuing an HttpOnly, Secure, SameSite=Lax signed session cookie	Swap middleware to Supabase Auth / OAuth while keeping getCurrentUserId() contract identical
-AI / LLM Layer	Lightweight Gemini API client (@google/genai, e.g., gemini-2.5-flash) with Structured Outputs (application/json) abstracted behind lib/ai/provider.ts	Add FastAPI microservice for YOLOv8 LH-strip quantification, bilingual 한약 pouch/lab OCR, and pgvector guideline RAG
+Database	PostgreSQL 16: local Docker Postgres (docker-compose.yml) in dev, hosted Neon Postgres (DATABASE_URL with SSL) in production. Accessed through one `pg` Pool + Drizzle query builder in db/index.ts; schema changes only via hand-written SQL migrations (db/migrations/*.sql, applied by db/migrate.ts)	Every table includes user_id UUID NOT NULL so enabling a hosted auth provider + RLS requires zero schema rewrite
+Authentication	Single-user passcode gate (APP_PASSCODE, minimum 8 characters recommended) issuing an HttpOnly, Secure (production), SameSite=Lax HMAC-signed session cookie (30 days). Optional Apple Shortcuts bearer token (SHORTCUT_API_TOKEN) accepted on three write routes only (see §6)	Swap proxy/session code to a hosted auth provider / OAuth while keeping getCurrentUserId() contract identical
+AI / LLM Layer	Pluggable light-LLM client behind lib/ai/provider.ts: LLM_PROVIDER = "mock" | "gemini" | "ollama". Gemini (@google/genai, e.g., gemini-2.5-flash) uses JSON-schema Structured Outputs (application/json); Ollama uses /api/chat with a JSON schema in `format`; mock is deterministic and offline. All automated tests run with LLM_PROVIDER="mock"	Add FastAPI microservice for YOLOv8 LH-strip quantification, bilingual 한약 pouch/lab OCR, and pgvector guideline RAG
 Testing	Vitest (unit tests for guardrails, stats, PII scrubber, API contracts) + Playwright (mobile viewport E2E)	CI/CD pipeline with LLM golden-set regression evals
 3. Database Schema (PostgreSQL)
 Create SQL migrations (e.g., db/migrations/001_init.sql) implementing these four tables. Keep column semantics clean and forward-compatible with V2 multi-modal tables (lab_results, cv_captures).
@@ -63,7 +63,7 @@ CREATE TABLE daily_logs (
     user_id             UUID NOT NULL,
     log_date            DATE NOT NULL,
     -- Core 5-second check-in fields
-    han_yak_doses       SMALLINT CHECK (han_yak_doses BETWEEN 0 AND 3), -- 0=none, 1=morning/evening, 2=both
+    han_yak_doses       SMALLINT CHECK (han_yak_doses BETWEEN 0 AND 3), -- 0=none, 1=one pouch, 2=both (full day), 3=allowed max (e.g., extra Shortcut tap)
     cycle_signal        TEXT NOT NULL DEFAULT 'none'
                         CHECK (cycle_signal IN ('none', 'spotting', 'cramps', 'withdrawal_bleed', 'natural_period')),
     energy_level        SMALLINT CHECK (energy_level BETWEEN 1 AND 3),  -- 1=low, 2=steady, 3=good
@@ -90,6 +90,7 @@ CREATE TABLE generated_briefs (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id         UUID NOT NULL,
     brief_type      TEXT NOT NULL CHECK (brief_type IN ('weekly_reflection', 'hanuiwon_visit', 'obgyn_visit')),
+    language        TEXT NOT NULL DEFAULT 'ko' CHECK (language IN ('ko', 'en')), -- part of the cache key
     date_from       DATE NOT NULL,
     date_to         DATE NOT NULL,
     computed_stats  JSONB NOT NULL,           -- Deterministic TypeScript stats snapshot
@@ -117,15 +118,21 @@ Implement these three modules in lib/domain/ with 100% unit-test coverage.
 4.1 Amenorrhea & Anchor Counter (lib/domain/amenorrhea.ts)
 Compute the user's current continuous timeline state from daily_logs and regimens:
 
-Anchor date resolution (in priority order):
+Anchor date resolution (most-recent-event rule; all candidate dates must be <= today, later dates are ignored):
 
-Most recent daily_logs.log_date where cycle_signal = 'natural_period'.
+Collect up to three candidates:
 
-Most recent daily_logs.log_date where cycle_signal = 'withdrawal_bleed'.
+- natural_period: latest daily_logs.log_date where cycle_signal = 'natural_period'.
+- withdrawal_bleed: latest daily_logs.log_date where cycle_signal = 'withdrawal_bleed'.
+- pill_stop: latest regimens.ended_at where is_baseline_pill_stop = TRUE.
 
-Most recent regimens.ended_at where is_baseline_pill_stop = TRUE.
+The anchor is the candidate with the most recent calendar date. An older natural_period never overrides a more recent withdrawal_bleed or pill_stop. Tie-breaker when two candidates share the exact same date: natural_period > withdrawal_bleed > pill_stop.
 
-Earliest recorded regimens.started_at or daily_logs.log_date.
+Fallback (only if none of the three candidates exist): tracking_start = earliest recorded regimens.started_at or daily_logs.log_date (<= today). If no data exists at all, there is no anchor (state reports anchorType: null, daysWithoutNaturalBleed: null, guardrailLevel: 'none').
+
+AmenorrheaState always preserves anchorType and anchorDate so the OB/GYN brief can state exactly which event the count starts from.
+
+Day numbering: daysWithoutNaturalBleed = today − anchorDate in whole calendar days (the anchor day itself is Day 0). The Home header, the guardrail banner, and every brief show this same number. "today" is the client-provided date for UI requests, or the current date in APP_TIMEZONE for server-side defaults (e.g., /api/logs/quick).
 
 Deterministic Clinical Guardrail Levels:
 
@@ -223,7 +230,7 @@ Mapping hints:
 5.2 POST /api/briefs/weekly — Calm Weekly Reflection
 Input: { dateTo?: "YYYY-MM-DD", language?: "ko" | "en" } (defaults to trailing 7 days).
 
-Caching: Return existing row from generated_briefs if one was already generated for the same (brief_type, date_from, date_to) and no new logs were updated since created_at (unless forceRegenerate: true).
+Caching: Return existing row from generated_briefs if one was already generated for the same (brief_type, language, date_from, date_to) and no daily_logs row in the window has updated_at later than the brief's created_at (unless forceRegenerate: true). The same cache rule applies to /api/briefs/clinic.
 
 Prompt Contract: Feed WindowStats + sanitized raw_note snippets. Instruct the LLM to write 2–3 calm, supportive sentences noting subtle shifts (e.g., energy, warmth, digestion, or consistency). Strictly forbid guilt language, period date predictions, or medical advice.
 
@@ -239,16 +246,19 @@ hanuiwon_visit (한의원 / Korean Medicine View): Focus on active 한약 batch 
 obgyn_visit (OB/GYN View): Focus on exact pill discontinuation date (if logged), continuous days of amenorrhea, any spotting/cramping dates, energy/metabolic notes, concurrent supplements or herbal regimens (high-level labels only), and clear questions to ask the doctor (e.g., endometrial thickness check if >= 90 days).
 
 6. REST API Surface
-All /api/* routes (except /api/auth/login and /api/health) require a valid signed session cookie and resolve userId via getCurrentUserId().
+All /api/* routes (except /api/auth/login and /api/health) require a valid signed session cookie and resolve userId via getCurrentUserId(). proxy.ts (Next.js 16 name for middleware) performs a first check, and every route handler re-checks auth itself (defense in depth; never rely on proxy alone).
+
+Apple Shortcuts bearer auth: when SHORTCUT_API_TOKEN is configured (minimum 32 characters; shorter or empty values disable bearer auth), `Authorization: Bearer <SHORTCUT_API_TOKEN>` is accepted as an alternative to the session cookie ONLY on PUT /api/logs/:date, POST /api/parse-note, and POST /api/logs/quick. Bearer requests resolve to DEFAULT_USER_ID. Comparison is constant-time. Every other route rejects bearer-only requests with 401.
 
 Method & Route	Purpose
-POST /api/auth/login	Validate APP_PASSCODE, set HttpOnly signed session cookie
+POST /api/auth/login	Validate APP_PASSCODE (constant-time compare, ~400 ms fixed delay on failure), set HttpOnly signed session cookie
 POST /api/auth/logout	Clear session cookie
 GET /api/today?date=YYYY-MM-DD	Return today's daily_logs row, active regimens, and deterministic amenorrheaState
-PUT /api/logs/:date	Upsert daily check-in fields (Tap Path or tag correction)
+PUT /api/logs/:date	Upsert daily check-in fields (Tap Path or tag correction). Cookie or Shortcut bearer
+POST /api/logs/quick	Apple Shortcuts 1-tap endpoint. Body { action: "increment_han_yak" }: increments han_yak_doses for today's date in APP_TIMEZONE (null → 1, capped at 3), creating the row if needed; returns the updated log. Cookie or Shortcut bearer
 GET /api/logs?from=&to=	Fetch range of daily logs for Timeline view
 GET /api/regimens / POST /api/regimens / PATCH /api/regimens/:id	List, start, or end treatment eras (e.g., close Batch #1, start Batch #2, record stopped pill date)
-POST /api/parse-note	Parse casual Korean/English note via LLM Structured Outputs and merge into daily_logs
+POST /api/parse-note	Parse casual Korean/English note via the configured LLM provider and merge into daily_logs. Cookie or Shortcut bearer
 POST /api/briefs/weekly	Generate or return cached 7-day reflection
 POST /api/briefs/clinic	Generate or return cached hanuiwon_visit or obgyn_visit brief
 GET /api/export	Download complete user data as JSON (portability & ownership)
@@ -282,7 +292,7 @@ Conditional Guardrail Banner: Shown only when guardrailLevel === 'obgyn_check_nu
 
 4 Oversized Tap Controls (Auto-save on tap with subtle "Saved" toast):
 
-한약 Today: [ None ] [ 1 Pouch ] [ 2 Pouches ]
+한약 Today: [ None ] [ 1 Pouch ] [ 2 Pouches ] — if a day holds 3 (e.g., an accidental extra Shortcut tap), show a neutral read-only "3" indicator; tapping None, 1 Pouch, or 2 Pouches sets the value outright (absolute PUT, never an increment) and cleanly overwrites the 3.
 
 Energy: [ Low ] [ Steady ] [ Good ]
 
@@ -334,6 +344,7 @@ Plaintext
 │       ├── today/route.ts
 │       ├── logs/route.ts
 │       ├── logs/[date]/route.ts
+│       ├── logs/quick/route.ts         # Apple Shortcuts 1-tap (bearer or cookie)
 │       ├── regimens/route.ts
 │       ├── regimens/[id]/route.ts
 │       ├── parse-note/route.ts
@@ -348,10 +359,11 @@ Plaintext
 │   ├── RegimenSheet.tsx
 │   └── TimelineGrid.tsx
 ├── db/
-│   ├── index.ts                        # Postgres pool + Drizzle/query helpers
-│   ├── schema.ts
+│   ├── index.ts                        # Postgres pool (local Docker or Neon SSL) + Drizzle
+│   ├── schema.ts                       # Drizzle table defs mirroring the SQL migrations
+│   ├── migrate.ts                      # Ordered, idempotent SQL migration runner
 │   ├── migrations/001_init.sql
-│   └── seed.ts                         # Realistic 90-day post-pill + 한약 synthetic seed
+│   └── seed.ts                         # Scenarios: transition-60 (default) | guardrail-92
 ├── lib/
 │   ├── auth/session.ts                 # Signed cookie + getCurrentUserId()
 │   ├── domain/
@@ -359,7 +371,7 @@ Plaintext
 │   │   ├── stats.ts                    # Deterministic adherence & constitutional deltas
 │   │   └── types.ts
 │   ├── ai/
-│   │   ├── provider.ts                 # Gemini SDK wrapper + mock provider for tests
+│   │   ├── provider.ts                 # LLM_PROVIDER: mock | gemini | ollama
 │   │   ├── sanitize.ts                 # PII / clinic_name scrubber
 │   │   ├── parseNote.ts                # Structured Outputs schema + prompt
 │   │   └── generateBrief.ts            # Weekly + dual-clinician prompt builders
@@ -370,21 +382,34 @@ Plaintext
 ├── tests/
 │   ├── unit/{amenorrhea,stats,sanitize,parseNote}.test.ts
 │   └── e2e/checkin-flow.spec.ts
+├── proxy.ts                            # Next.js 16 proxy (formerly middleware.ts): first-line auth gate
 ├── docker-compose.yml                  # Local Postgres 16 for zero-friction dev
+├── AGENTS.md                           # Agent conventions, file ownership, milestone checklist
 ├── .env.example
 └── SPEC.md
 .env.example:
 
 Bash
+# Local Docker:  postgresql://postgres:postgres@localhost:5432/pmos_tracker
+# Neon (prod):   postgresql://USER:PASSWORD@ep-xxxx-pooler.REGION.aws.neon.tech/pmos_tracker?sslmode=require
 DATABASE_URL="postgresql://postgres:postgres@localhost:5432/pmos_tracker"
-APP_PASSCODE="change-me-6-digits"
+# "auto" = SSL on when the URL has sslmode=require|verify-full or the host is *.neon.tech; "true"/"false" force it
+DATABASE_SSL="auto"
+# Minimum 8 characters recommended (passphrase preferred): the session cookie lasts 30 days
+APP_PASSCODE="change-me-at-least-8-chars"
 SESSION_SECRET="generate-32-byte-random-hex"
 DEFAULT_USER_ID="00000000-0000-0000-0000-000000000001"
+# IANA timezone used for server-side "today" (e.g., /api/logs/quick, seed dates)
+APP_TIMEZONE="Asia/Seoul"
+# Apple Shortcuts bearer token; empty or < 32 chars disables bearer auth
+SHORTCUT_API_TOKEN=""
 
-# AI Provider ("gemini" | "mock")
-LLM_PROVIDER="gemini"
+# AI Provider ("mock" | "gemini" | "ollama"); tests always force "mock"
+LLM_PROVIDER="mock"
 GEMINI_API_KEY=""
 GEMINI_MODEL="gemini-2.5-flash"
+OLLAMA_BASE_URL="http://localhost:11434"
+OLLAMA_MODEL="qwen2.5:7b-instruct"
 
 # Optional Web Push (generate via `npx web-push generate-vapid-keys`)
 NEXT_PUBLIC_VAPID_PUBLIC_KEY=""
@@ -396,9 +421,11 @@ Execute sequentially. Verify tests and builds at the end of every milestone befo
 Milestone 1: Foundation, Database & Auth Gate
 Initialize Next.js (App Router, TypeScript, Tailwind CSS) and docker-compose.yml for Postgres.
 
-Apply 001_init.sql and create db/seed.ts with a realistic 60-day transition scenario (stopped oral contraceptive → 한약 Batch #1 → 한약 Batch #2, partial daily logs, occasional Korean notes, zero natural bleed) plus a 92-day fixture to test the guardrail banner.
+Apply 001_init.sql and create db/seed.ts with a realistic 60-day transition scenario (stopped oral contraceptive → 한약 Batch #1 → 한약 Batch #2, partial daily logs, occasional Korean notes, zero natural bleed) plus a 92-day fixture to test the guardrail banner. Both scenarios target DEFAULT_USER_ID: `npm run db:seed` (default `transition-60`, expected anchor pill_stop, Day 60) and `npm run db:seed -- --scenario=guardrail-92` (expected Day 92, obgyn_check_nudge). Each run deletes and re-inserts that user's rows in one transaction.
 
-Implement passcode login (/login, POST /api/auth/login) and middleware.ts protecting all app and API routes.
+Ensure db/index.ts works with local Docker Postgres and Neon (SSL) from the same code path.
+
+Implement passcode login (/login minimal working form, restyled in Milestone 4; POST /api/auth/login), proxy.ts protecting all app and API routes, in-handler auth checks, and the Shortcut bearer allowlist.
 
 Exit Gate: npm run db:migrate && npm run db:seed succeeds cleanly; unauthenticated requests to /api/today return 401.
 
@@ -407,9 +434,9 @@ Implement lib/domain/amenorrhea.ts, lib/domain/stats.ts, and lib/ai/sanitize.ts.
 
 Write Vitest unit tests covering:
 
-Anchor date precedence (natural_period > withdrawal_bleed > pill_stop > tracking_start).
+Anchor resolution: most recent of natural_period / withdrawal_bleed / pill_stop wins (an older natural_period never overrides a newer withdrawal_bleed or pill_stop); same-date tie-breaker natural_period > withdrawal_bleed > pill_stop; tracking_start only when none of the three exist; future-dated entries ignored; anchorType preserved.
 
-Exact boundary behavior at Day 74 (none), Day 75 (soft_info), Day 89 (soft_info), and Day 90 (obgyn_check_nudge).
+Exact boundary behavior at Day 74 (none), Day 75 (soft_info), Day 89 (soft_info), and Day 90 (obgyn_check_nudge), with the anchor day counted as Day 0.
 
 Adherence math and first-half vs. second-half constitutional trend deltas.
 
@@ -418,9 +445,9 @@ PII scrubbing of clinic names, personal names, emails, and phone numbers.
 Exit Gate: npm test passes 100% of unit tests.
 
 Milestone 3: Core CRUD APIs & Light LLM Routes
-Build /api/today, /api/logs, /api/logs/[date], /api/regimens, and /api/export.
+Build /api/today, /api/logs, /api/logs/[date], /api/logs/quick, /api/regimens, and /api/export.
 
-Build lib/ai/provider.ts with both live Gemini Structured Outputs support and a deterministic LLM_PROVIDER=mock mode so CI/local tests run offline at zero cost.
+Build lib/ai/provider.ts with LLM_PROVIDER = "mock" | "gemini" | "ollama": live Gemini JSON-schema Structured Outputs, Ollama /api/chat with a JSON schema `format`, and a deterministic mock mode so CI/local tests run offline at zero cost.
 
 Implement /api/parse-note (preserving existing tapped fields when LLM returns null), /api/briefs/weekly (with DB caching), and /api/briefs/clinic (deterministic Markdown stats header + LLM narrative).
 
@@ -446,4 +473,19 @@ Fail gracefully: If the Gemini API times out or errors during /api/parse-note, s
 
 No secrets in git: Keep .env.local gitignored and document every variable in .env.example.
 
+Passcode strength: V1 has no DB-backed lockout. Brute-force mitigation is a ~400 ms fixed delay on failed logins plus constant-time comparison. Use an APP_PASSCODE of at least 8 characters (a passphrase is better), because a session cookie stays valid for 30 days.
+
 Commit discipline: Keep changes cleanly separated by Milestone (1 through 4) and report test results after each milestone.
+11. Decision Log (2026-12-01, owner-approved)
+- Database: local Docker Postgres 16 in dev, Neon Postgres (SSL) in production, one db/index.ts code path (DATABASE_SSL="auto" | "true" | "false").
+- Apple Shortcuts: optional SHORTCUT_API_TOKEN bearer auth on PUT /api/logs/:date, POST /api/parse-note, POST /api/logs/quick only.
+- LLM providers: LLM_PROVIDER = "mock" | "gemini" | "ollama"; automated tests always use "mock".
+- Day numbering: anchor day = Day 0; guardrail fires at today − anchor >= 90 (soft_info at >= 75).
+- han_yak_doses: 0–3 in DB and domain; increment_han_yak caps at 3; UI taps of None / 1 / 2 always overwrite (including a stored 3).
+- Anchor: most recent of natural_period / withdrawal_bleed / pill_stop (dates <= today); same-date tie-breaker natural_period > withdrawal_bleed > pill_stop; tracking_start only as fallback; anchorType preserved for briefs.
+- Seed: `--scenario=guardrail-92` re-seeds DEFAULT_USER_ID; default scenario is transition-60.
+- /login: minimal working form in Milestone 1; Frontend restyles in Milestone 4.
+- Passcode: no DB lockout in V1; ~400 ms failure delay + constant-time compare; minimum 8-character passcode recommended.
+- Next.js 16: route protection lives in proxy.ts (middleware.ts is deprecated); route handlers re-check auth.
+- generated_briefs gains a `language` column ('ko' | 'en', default 'ko') so a Korean and an English brief for the same window never collide in the cache.
+- API JSON is camelCase; `bodySignals` inner keys and the LLM extraction schema stay snake_case. Shared contracts live in lib/domain/types.ts.

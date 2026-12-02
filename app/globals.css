@@ -1,0 +1,18 @@
+@import "tailwindcss";
+
+/* Calm palette (SPEC §7). Frontend extends these tokens in Milestone 4. */
+@theme {
+  --color-alabaster: #faf9f6;
+  --color-card: #ffffff;
+  --color-card-border: #e8e4dc;
+  --color-sage: #557163;
+  --color-terracotta: #c78a5b;
+  --color-charcoal: #242826;
+  --color-stone: #68706c;
+}
+
+body {
+  background: var(--color-alabaster);
+  color: var(--color-charcoal);
+  font-family: system-ui, -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+}

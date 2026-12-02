@@ -1,0 +1,100 @@
+<!-- BEGIN:nextjs-agent-rules -->
+
+## This is NOT the Next.js you know
+
+This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` (resolved from this file's directory; in monorepos the `next` package may not be visible from the repo root) before writing any code. Heed deprecation notices.
+
+This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
+
+<!-- END:nextjs-agent-rules -->
+
+# AGENTS.md — PMOS/PCOS Tracker
+
+Source of truth: `SPEC.md`. If this file and SPEC.md disagree, SPEC.md wins — report the conflict to the Orchestrator so both are fixed.
+
+## Commands
+- `docker compose up -d db` — local Postgres 16 on :5432
+- `npm run db:migrate` — apply `db/migrations/*.sql` in order; idempotent (tracked in `schema_migrations`)
+- `npm run db:seed` — reset DEFAULT_USER_ID data to the `transition-60` scenario (anchor pill_stop, Day 60)
+- `npm run db:seed -- --scenario=guardrail-92` — reset DEFAULT_USER_ID to the Day-92 fixture (obgyn_check_nudge)
+- `npm run dev` | `npm run build` | `npm run lint` | `npm run typecheck`
+- `npm test` — Vitest; always runs with `LLM_PROVIDER=mock`; no network
+- `npm run test:e2e` — Playwright, 390x844 viewport (added in M4)
+
+Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-exists=.env.local`.
+
+## Locked stack
+- Next.js 16 App Router, React 19, TypeScript strict, Tailwind v4 (tokens in `app/globals.css` `@theme`). `cacheComponents` is on.
+- Postgres 16 — Docker locally, Neon in production — via one `pg` Pool + Drizzle query builder (`db/index.ts`). Schema changes only through hand-written SQL in `db/migrations/`; `db/schema.ts` mirrors the SQL.
+- zod v4 at every boundary. Vitest (unit/API) + Playwright (E2E).
+- All LLM calls go through `lib/ai/provider.ts` (`mock | gemini | ollama`).
+- Route protection: `proxy.ts` (Next 16 name for middleware, Node runtime) PLUS an auth check inside every route handler.
+
+## File ownership (write scope)
+| Owner        | Paths |
+|--------------|-------|
+| Orchestrator | root config (package.json, package-lock.json, tsconfig.json, next.config.ts, eslint.config.mjs, vitest.config.ts, docker-compose.yml, .env.example, .gitignore), AGENTS.md, SPEC.md, `lib/domain/types.ts`, git commits |
+| Backend      | `db/`, `lib/domain/*` except types.ts, `lib/ai/`, `lib/auth/`, `lib/server/` (env, clock), `app/api/` (shared route helpers in `app/api/_lib/`), `proxy.ts`, `tests/unit/`, `tests/api/` |
+| Frontend     | `app/**` except `app/api/`, `components/`, `lib/i18n/`, `public/` |
+| QA           | `tests/e2e/`, `playwright.config.ts` |
+| Reviewer     | read-only, everywhere |
+
+- Only the Orchestrator edits `lib/domain/types.ts`. Need a contract change? Stop, report `BLOCKED`, include the proposed diff.
+- Never edit a file outside your scope, even for a typo. Report it instead.
+- Need a new dependency or npm script? Report it; the Orchestrator installs it.
+- Do not run `git commit`, `git reset`, `git checkout`, or `git stash`. The Orchestrator owns git.
+
+## Domain rules
+- Calendar dates are `IsoDate` strings (`YYYY-MM-DD`) end to end. Server-side "today" is computed in `APP_TIMEZONE`.
+- `lib/domain/*` are pure functions: no DB, no fetch, no `new Date()` / `Date.now()`. Pass `today` in.
+- Anchor = most recent of natural_period / withdrawal_bleed / pill_stop with date <= today. Same-date tie-breaker: natural_period > withdrawal_bleed > pill_stop. Fallback `tracking_start` = earliest regimen start or log date, only when none of the three exist. Always return `anchorType` and `anchorDate`.
+- `daysWithoutNaturalBleed = today − anchorDate` in whole calendar days (anchor day = Day 0). Guardrail: < 75 `none`, 75–89 `soft_info`, >= 90 `obgyn_check_nudge`. Header, banner, and briefs show this same number.
+- Ignore log and regimen dates later than `today` in all domain math.
+- `han_yak_doses` is 0–3. `increment_han_yak` caps at 3. UI taps of None/1/2 are absolute writes that overwrite any stored value, including 3.
+
+## API rules
+- Every route handler: auth first (`requireUser`), then zod-parse params/query/body, then query scoped by that `userId`. Never take `user_id` from client input.
+- Bearer `SHORTCUT_API_TOKEN` works ONLY on `PUT /api/logs/:date`, `POST /api/parse-note`, `POST /api/logs/quick`, and only when the token is set and ≥ 32 chars. Bearer resolves to DEFAULT_USER_ID.
+- Error shape: `{ "error": { "code": string, "message": string } }` with the matching HTTP status (400 validation, 401 auth, 404 missing, 500 unexpected). Never leak stack traces or SQL.
+- With `cacheComponents` on, a GET handler that reads no request data may be prerendered at build time. Every GET handler must read the request (auth does this) or call `await connection()` before touching the DB.
+
+## LLM rules
+- Build payloads only from `lib/ai/sanitize.ts` output: no UUIDs, user_id, clinic_name, names, phones, emails, or addresses.
+- zod-validate every LLM response before any DB write.
+- The LLM never counts days, computes averages or adherence, picks dates, or sets guardrail levels. Those come from `lib/domain/`.
+- On any LLM error or timeout in `/api/parse-note`, still persist `raw_note` and return the calm fallback ("Note saved — tap tags manually if you'd like").
+- No diagnosis, no ovulation/bleed date prediction, no dosage advice in prompts or outputs.
+
+## UI rules
+- Every user-facing string lives in `lib/i18n/strings.ts` (ko + en).
+- Zero-guilt: no red, no "late", no streak counters, no pregnancy prompts, no unchecked daily supplement lists (supplements stay inside the collapsed `+ Supplement` chip).
+- Terracotta `#C78A5B` is the only warning tint. Palette: bg `#FAF9F6`, card `#FFFFFF` / border `#E8E4DC`, primary `#557163`, text `#242826` / `#68706C`.
+- Tap targets ≥ 48px. Bottom nav: Today, Timeline, Briefs, Settings.
+
+## Scope guard (V1)
+No pgvector, RAG, CV/OCR, OAuth providers, Python services, or cycle/ovulation prediction ML.
+
+## Security
+- Session: HMAC-SHA256 signed cookie; HttpOnly, SameSite=Lax, Secure in production; 30-day expiry; constant-time compares.
+- Login: constant-time passcode compare + ~400 ms fixed delay on failure. No DB lockout in V1; recommend APP_PASSCODE ≥ 8 chars.
+- Never commit `.env.local` or any secret. Add every new env var to `.env.example` in the same change.
+
+## Tests
+- Never skip, delete, or loosen an assertion to pass a gate. Fix the code or report FAIL.
+- Tests never call a real LLM or external network.
+
+## Subagent report format (mandatory)
+```
+Status: PASS | FAIL | BLOCKED
+Files Changed: exact paths
+Commands Run: exact commands + pass/fail counts
+Findings / Risks: one bullet per issue, or None
+```
+
+## Milestones
+- [ ] M1 Foundation, DB & Auth — `db:migrate` + `db:seed` clean (both scenarios); unauthenticated `/api/today` → 401; Shortcut bearer allowlist enforced
+- [ ] M2 Domain + unit tests — amenorrhea, stats, sanitize; boundaries 74/75/89/90; anchor most-recent rule + tie-breaks; `npm test` 100% green
+- [ ] M3 CRUD + LLM routes — all `/api/*` incl. `/api/logs/quick`; provider mock|gemini|ollama; contract tests green under mock; build green
+- [ ] M4 PWA UI + blind E2E — 4 screens, manifest/SW, KR/EN, print CSS; lint, test, build, E2E all green
+
+Each milestone closes only after the Reviewer gate has no open BLOCKERs and the owner signs off.
