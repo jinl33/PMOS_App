@@ -1,0 +1,1019 @@
+import { describe, expect, it } from "vitest";
+import { buildScenario, SCENARIO_NAMES, SYNTHETIC_CLINIC_NAME, SYNTHETIC_PHONE } from "@/db/scenarios";
+import {
+  assertNoPii,
+  buildScrubContext,
+  findPii,
+  FORBIDDEN_PAYLOAD_KEYS,
+  PiiLeakError,
+  PLACEHOLDERS,
+  sanitizeDayContext,
+  sanitizeNote,
+  sanitizeWindowStats,
+  scrubText,
+  toLlmRegimenSummary,
+  type ScrubContext,
+} from "@/lib/ai/sanitize";
+import {
+  DailyLogSchema,
+  RAW_NOTE_MAX_CHARS,
+  RegimenSchema,
+  RegimenSummarySchema,
+  WindowStatsSchema,
+  type DailyLog,
+  type Regimen,
+  type RegimenSummary,
+  type WindowStats,
+} from "@/lib/domain/types";
+
+/* ------------------------------------------------------------------ */
+/* Fixtures                                                            */
+/* ------------------------------------------------------------------ */
+
+const CLINIC_CTX: ScrubContext = { clinicNames: [SYNTHETIC_CLINIC_NAME, "Seoul Women's Clinic"] };
+const PERSON_CTX: ScrubContext = { personNames: ["Jane Roe", "Ann", "박지영"] };
+
+/** [label, input, expected, ctx?] */
+type Case = [label: string, input: string, expected: string, ctx?: ScrubContext];
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/* ------------------------------------------------------------------ */
+/* Positive table: every category, Korean / English / Konglish         */
+/* ------------------------------------------------------------------ */
+
+const POSITIVE: Record<string, Case[]> = {
+  "clinic via ctx": [
+    ["exact", "가상테스트한의원 다녀옴", "[clinic] 다녀옴", CLINIC_CTX],
+    ["internal spaces", "가상 테스트 한의원에서 침 맞음", "[clinic]에서 침 맞음", CLINIC_CTX],
+    ["partial spaces, Konglish", "가상테스트 한의원 visit was ok", "[clinic] visit was ok", CLINIC_CTX],
+    ["English, case-insensitive", "went to SEOUL WOMEN'S CLINIC today", "went to [clinic] today", CLINIC_CTX],
+    ["English, extra whitespace", "seoul  women's   clinic 예약함", "[clinic] 예약함", CLINIC_CTX],
+    ["decomposed Hangul (NFD)", `${SYNTHETIC_CLINIC_NAME.normalize("NFD")} 감`, "[clinic] 감", CLINIC_CTX],
+    ["bidi control inside", "가상\u202E테스트한의원", "[clinic]", CLINIC_CTX],
+  ],
+  "generic clinic": [
+    ["한의원 name", "푸른숲한의원 다녀옴", "[clinic] 다녀옴"],
+    ["여성의원 name", "서울여성의원 예약", "[clinic] 예약"],
+    ["branch word kept", "강남 차병원 다녀옴", "강남 [clinic] 다녀옴"],
+    ["한방병원 name", "서울한방병원", "[clinic]"],
+    ["산부인과 name", "미래산부인과 초음파", "[clinic] 초음파"],
+    ["클리닉 name", "하늘클리닉", "[clinic]"],
+    ["department inside name", "서울내과의원", "[clinic]"],
+    ["pharmacy, Konglish", "온누리약국에서 vitamin 삼", "[clinic]에서 vitamin 삼"],
+    ["ASCII brand + 병원", "CHA병원 검진 done", "[clinic] 검진 done"],
+    ["English Clinic", "Went to Mayo Clinic today", "Went to [clinic] today"],
+    ["English Hospital, lead word kept", "The Seoul National University Hospital ER", "The [clinic] ER"],
+    ["Women's Clinic", "Sunrise Women's Clinic", "[clinic]"],
+  ],
+  person: [
+    ["surname + 원장님", "김원장님이 맥 짚어줌", "[person]원장님이 맥 짚어줌"],
+    ["surname, space, 원장님, Konglish", "김 원장님 said rest", "[person] 원장님 said rest"],
+    ["full name + 선생님", "박지영 선생님이 설명해줌", "[person] 선생님이 설명해줌"],
+    ["full name + 씨", "이수진씨 연락옴", "[person]씨 연락옴"],
+    ["surname + 교수님", "최교수님 진료", "[person]교수님 진료"],
+    ["surname + 간호사님", "박간호사님", "[person]간호사님"],
+    ["surname + 실장님", "정실장님", "[person]실장님"],
+    ["two-syllable surname 남궁", "남궁민 선생님", "[person] 선생님"],
+    ["two-syllable surname alone", "황보 원장님", "[person] 원장님"],
+    ["two-syllable surname + 씨", "선우진씨", "[person]씨"],
+    ["English Dr.", "Dr. Kim said rest", "Dr. [person] said rest"],
+    ["English Mrs.", "Mrs. Lee called", "Mrs. [person] called"],
+    ["English possessive kept", "Ms. Kim's clinic", "Ms. [person]'s clinic"],
+    ["Dr. + Hangul name", "Dr. 김 추천", "Dr. [person] 추천"],
+    ["romanized surname + 원장님", "Kim 원장님 said ok", "[person] 원장님 said ok"],
+    ["romanized full name + 선생님", "Jiyoung Park 선생님", "[person] 선생님"],
+    ["Dr. is a title, not Drive", "took 2 Advil Dr. Kim said rest", "took 2 Advil Dr. [person] said rest"],
+    ["ctx person, English", "Jane Roe called", "[person] called", PERSON_CTX],
+    ["ctx person, spacing/case", "jane  roe called", "[person] called", PERSON_CTX],
+    ["ctx person, ASCII boundary", "Ann called", "[person] called", PERSON_CTX],
+    ["ctx person, Hangul + particle", "박지영이랑 통화", "[person]이랑 통화", PERSON_CTX],
+  ],
+  phone: [
+    ["KR mobile dashes", "010-1234-5678", "[phone]"],
+    ["KR mobile dots", "010.1234.5678", "[phone]"],
+    ["KR mobile spaces", "010 1234 5678", "[phone]"],
+    ["KR mobile bare", "01012345678", "[phone]"],
+    ["KR mobile spaced dashes", "call me at 010 - 1234 - 5678", "call me at [phone]"],
+    ["KR mobile attached to Hangul", "연락처010-1234-5678로 문자", "연락처[phone]로 문자"],
+    ["Seoul landline", "02-123-4567", "[phone]"],
+    ["regional landline", "031-123-4567", "[phone]"],
+    ["070", "070-1234-5678", "[phone]"],
+    ["+82 space", "+82 10-1234-5678", "[phone]"],
+    ["+82 dash", "+82-10-1234-5678", "[phone]"],
+    ["+82 bare", "+821012345678", "[phone]"],
+    ["+82 (0)2", "+82 (0)2 123 4567", "[phone]"],
+    ["US parens", "(555) 123-4567", "[phone]"],
+    ["US +1 spaces", "+1 555 123 4567", "[phone]"],
+    ["US dots", "555.123.4567", "[phone]"],
+    ["international", "+44 20 7946 0958 called", "[phone] called"],
+    ["seed fake phone", SYNTHETIC_PHONE, "[phone]"],
+  ],
+  email: [
+    ["plain", "jane.doe@example.com", "[email]"],
+    ["Korean sentence", "메일 jane@x.co.kr 로 보내줌", "메일 [email] 로 보내줌"],
+    ["uppercase", "JANE.DOE@EXAMPLE.COM", "[email]"],
+    ["plus tag, trailing dot", "contact: first+tag@sub.example.org.", "contact: [email]."],
+    ["local part looks like a domain", "john.me@example.com", "[email]"],
+    ["attached to Hangul", "오늘jane_doe99@naver.com 확인", "오늘[email] 확인"],
+  ],
+  "address KR": [
+    ["road + number", "테헤란로 123", "[address]"],
+    ["road + hyphen number + particle", "봉은사로 12-3에 있음", "[address]에 있음"],
+    ["road + 길 + number", "역삼로 10길 5", "[address]"],
+    ["full address with apt", "서울시 강남구 테헤란로 123, 101동 1203호", "[address]"],
+    ["lot 번지", "역삼동 123-4번지", "[address]"],
+    ["lot without 번지", "역삼동 123-4", "[address]"],
+    ["apartment unit", "101동 1203호", "[address]"],
+    ["region pair", "서울시 강남구 살아요", "[address] 살아요"],
+    ["three-level region", "경기도 성남시 분당구", "[address]"],
+    ["region + dong", "서울 강남구 역삼동", "[address]"],
+    ["gu + dong + particle", "강남구 역삼동에서 진료", "[address]에서 진료"],
+    ["special city + lot", "서울특별시 강남구 역삼동 123-4번지", "[address]"],
+    ["numbered road", "주소: 서울 강남구 세종대로23길 5", "주소: [address]"],
+    ["region kept apart from activity word", "서울시 강남구 운동", "[address] 운동"],
+  ],
+  "address US": [
+    ["street", "123 Main St", "[address]"],
+    ["street + apt", "456 Oak Avenue Apt 5B", "[address]"],
+    ["Drive with period", "lives at 12 Elm Dr.", "lives at [address]"],
+    ["ordinal street + #", "99 W 5th St #4", "[address]"],
+    ["city, state zip", "San Francisco, CA 94103", "[address]"],
+    ["zip+4 is not a Seoul landline", "Boston, MA 02115-1234", "[address]"],
+    ["full line merged", "1600 Pennsylvania Ave NW, Washington, DC 20500", "[address]"],
+    ["Konglish full line", "집 주소 123 Main St, Boston, MA 02115", "집 주소 [address]"],
+  ],
+  uuid: [
+    ["v4", "123e4567-e89b-12d3-a456-426614174000", "[id]"],
+    ["default user id", "user 00000000-0000-0000-0000-000000000001 note", "user [id] note"],
+    ["uppercase", "ID: 123E4567-E89B-12D3-A456-426614174000", "ID: [id]"],
+    ["Korean sentence", "레코드 a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d 확인", "레코드 [id] 확인"],
+    ["hyphenless 32 hex", "0123456789abcdef0123456789abcdef", "[id]"],
+  ],
+  rrn: [
+    ["with hyphen", "900101-1234567", "[id]"],
+    ["bare, Korean", "주민번호 9001012234567", "주민번호 [id]"],
+    ["with space", "RRN 850315 2345678", "RRN [id]"],
+    ["foreigner gender digit", "외국인 900101-5234567", "외국인 [id]"],
+  ],
+  link: [
+    ["https with query", "https://example.com/booking?id=3", "[link]"],
+    ["www, trailing period kept", "see www.naver.com.", "see [link]."],
+    ["bare short link, Korean", "naver.me/abc 예약", "[link] 예약"],
+    ["parenthesized", "(https://x.kr/a).", "([link])."],
+    ["uppercase scheme", "HTTP://EXAMPLE.ORG/A", "[link]"],
+    ["URL containing a phone", "예약 링크 https://booking.clinic.kr/u/010-1234-5678 확인", "예약 링크 [link] 확인"],
+  ],
+};
+
+const ALL_POSITIVE: Case[] = Object.values(POSITIVE).flat();
+
+describe("PLACEHOLDERS", () => {
+  it("exposes the exact placeholder strings", () => {
+    expect(PLACEHOLDERS).toEqual({
+      clinic: "[clinic]",
+      person: "[person]",
+      phone: "[phone]",
+      email: "[email]",
+      address: "[address]",
+      id: "[id]",
+      link: "[link]",
+    });
+  });
+});
+
+describe("scrubText — positive table", () => {
+  for (const [category, cases] of Object.entries(POSITIVE)) {
+    it(`has at least 4 ${category} cases`, () => {
+      expect(cases.length).toBeGreaterThanOrEqual(4);
+    });
+    it.each(cases)(`${category}: %s`, (_label, input, expected, ctx) => {
+      expect(scrubText(input, ctx)).toBe(expected);
+    });
+  }
+
+  it("keeps health content around the PII", () => {
+    expect(scrubText("가상테스트한의원 김원장님이 맥 짚어줌, 아랫배 찌릿 010-1234-5678", CLINIC_CTX)).toBe(
+      "[clinic] [person]원장님이 맥 짚어줌, 아랫배 찌릿 [phone]",
+    );
+  });
+});
+
+describe("scrubText — idempotence", () => {
+  it.each(ALL_POSITIVE)("%s", (_label, input, _expected, ctx) => {
+    const once = scrubText(input, ctx);
+    expect(scrubText(once, ctx)).toBe(once);
+  });
+
+  it.each([
+    ["[clinic] 원장님", "[clinic] 원장님"],
+    ["[person]씨", "[person]씨"],
+    ["Dr. [person] 123 Main Dr", "Dr. [person] [address]"],
+    ["[address] 근처", "[address] 근처"],
+    ["user typed [Clinic] literal", "user typed [Clinic] literal"],
+  ])("never re-matches existing placeholders: %s", (input, expected) => {
+    expect(scrubText(input)).toBe(expected);
+    expect(scrubText(expected)).toBe(expected);
+  });
+
+  it("does not re-match a placeholder even when a ctx name equals its text", () => {
+    const ctx = { clinicNames: ["clinic"] };
+    const once = scrubText("[clinic] and clinic", ctx);
+    expect(once).toBe("[clinic] and [clinic]");
+    expect(scrubText(once, ctx)).toBe(once);
+  });
+
+  it("drops characters from the internal reserved range", () => {
+    expect(scrubText("\uE000 x \uE00F")).toBe(" x ");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Negative table: health text must survive unchanged                  */
+/* ------------------------------------------------------------------ */
+
+/** Every mapping-hint phrase and scope word from SPEC §5.1. */
+const SPEC_MAPPING_HINTS = [
+  "아침 한약만 먹음",
+  "한약 두 번 다 먹음",
+  "오늘 한약 못 먹음",
+  "저녁 한약도 먹음",
+  "took evening pouch too",
+  "took 1 pouch",
+  "피곤함",
+  "exhausted",
+  "괜찮음",
+  "컨디션 좋음",
+  "아랫배 찌릿",
+  "pelvic twinge",
+  "손발 차가움",
+  "수족냉증",
+  "아랫배 차가움",
+  "속 편함",
+  "더부룩",
+  "소화 안됨",
+  "부정출혈",
+  "소량 출혈",
+  "spotting",
+  "only",
+  "both",
+  "none today",
+  "두 번 다",
+  "만",
+  "too",
+  "also",
+  "another",
+  "도",
+  "더",
+  "아침 한약만 먹음, 오후에 좀 피곤하고 아랫배가 살짝 찌릿함",
+];
+
+const HEALTH_NUMBERS_AND_DATES = [
+  "37.2도",
+  "2026-12-01",
+  "Day 42",
+  "1-2번",
+  "3 pouches",
+  "21:00",
+  "30분 산책",
+  "BMI 23.5",
+  "체중 55kg",
+  "LH 2.3",
+  "체온 36.5도 21:00-22:00",
+  "2026.12.01 02:30",
+  "AMH 3.2 ng/mL",
+  "걸음 10,234보",
+  "BP 120/80",
+  "Magnesium 300mg",
+  "1588-1234",
+  "+5 1 2",
+  "+99 1234 1234 1234 1234",
+];
+
+const BARE_FACILITY_WORDS = [
+  "한의원 다녀옴",
+  "병원 감",
+  "산부인과 예약",
+  "한방병원",
+  "의원",
+  "대학병원",
+  "동네 병원",
+  "the clinic",
+  "한의원",
+  "여성의원",
+  "약국",
+  "클리닉",
+  "동네약국",
+  "피부클리닉",
+  "2차병원",
+  "24시약국",
+  "국회의원",
+  "University Hospital ER",
+  "Dental Clinic",
+  "Women's Clinic",
+  "The Clinic",
+  "Today Clinic visit",
+];
+
+const PERSON_TRAPS = [
+  "원장님이 맥 짚어줌",
+  "선생님",
+  "한약",
+  "오늘 컨디션",
+  "아랫배",
+  "손발",
+  "속 편함",
+  "택배 기사님 연락옴",
+  "고객님",
+  "손님",
+  "마음씨",
+  "호박씨",
+  "날씨 좋음",
+  "김씨",
+  "황보님",
+  "오늘은 원장님이 맥 짚어줌",
+  "오후에 원장님 진료",
+  "한약은 원장님이 지어줌",
+  "한의원 원장님이 맥 짚어줌",
+  "우리 원장님",
+  "전문의 선생님",
+  "한의사 선생님",
+  "유명한 선생님",
+  "정교수님",
+  "이사장님",
+  "Pilates 선생님",
+  "MS diagnosis",
+];
+
+const ADDRESS_TRAPS = [
+  "산책길 30분",
+  "출근길 1시간",
+  "산책길 2.5km",
+  "산책길 30 분 걸림",
+  "운동 30분",
+  "운동 1-2번",
+  "운동 1-2",
+  "새로 2 받음",
+  "따로 2 먹음",
+  "버스로 30분",
+  "한약 아침저녁으로 2포",
+  "물로 2컵",
+  "서울 친구랑 만남",
+  "서울 다시 감",
+  "경기 시작",
+  "강남역 2번 출구",
+  "강남구 운동",
+  "친구 역삼동",
+  "운동 [address]",
+  "친구 [address]",
+  "Took 2 Tylenol, 1 Advil",
+  "Day 3, OK 12345",
+  "e.g. rest",
+  "file.txt",
+];
+
+const NORMALIZATION_KEEPS = ["ㅠㅠ 소화 안됨 ㅋㅋ", "ㅠㅠ 55㎏ 36.5℃", "Oral Contraceptive (Stopped)", "한약 Batch #1", "Inositol"];
+
+describe("scrubText — negative table (must survive unchanged)", () => {
+  it.each(SPEC_MAPPING_HINTS)("SPEC §5.1 hint: %s", (text) => {
+    expect(scrubText(text)).toBe(text);
+  });
+  it.each(HEALTH_NUMBERS_AND_DATES)("health number/date: %s", (text) => {
+    expect(scrubText(text)).toBe(text);
+  });
+  it.each(BARE_FACILITY_WORDS)("bare facility word: %s", (text) => {
+    expect(scrubText(text)).toBe(text);
+  });
+  it.each(PERSON_TRAPS)("not a person: %s", (text) => {
+    expect(scrubText(text)).toBe(text);
+  });
+  it.each(ADDRESS_TRAPS)("not an address: %s", (text) => {
+    expect(scrubText(text)).toBe(text);
+  });
+  it.each(NORMALIZATION_KEEPS)("normalization keeps: %s", (text) => {
+    expect(scrubText(text)).toBe(text);
+  });
+  it("leaves the negative table untouched even with a ctx", () => {
+    for (const text of [...SPEC_MAPPING_HINTS, ...HEALTH_NUMBERS_AND_DATES, ...PERSON_TRAPS]) {
+      expect(scrubText(text, { ...CLINIC_CTX, ...PERSON_CTX })).toBe(text);
+    }
+  });
+});
+
+describe("scrubText — seed notes from db/scenarios.ts", () => {
+  for (const name of SCENARIO_NAMES) {
+    const scenario = buildScenario(name, "2026-12-01");
+    const notes = scenario.logs.map((l) => l.rawNote).filter((n): n is string => n !== null);
+    const ctx = buildScrubContext(scenario.regimens);
+
+    it(`${name}: has exactly one clinic note and one phone note`, () => {
+      expect(notes.length).toBe(8);
+      expect(notes.filter((n) => n.includes(SYNTHETIC_CLINIC_NAME))).toHaveLength(1);
+      expect(notes.filter((n) => n.includes(SYNTHETIC_PHONE))).toHaveLength(1);
+      expect(ctx.clinicNames).toEqual([SYNTHETIC_CLINIC_NAME]);
+    });
+
+    it.each(notes)(`${name}: %s`, (note) => {
+      const expected = note.replace(SYNTHETIC_CLINIC_NAME, PLACEHOLDERS.clinic).replace(SYNTHETIC_PHONE, PLACEHOLDERS.phone);
+      expect(scrubText(note, ctx)).toBe(expected);
+      expect(scrubText(note)).toBe(expected);
+      expect(scrubText(expected, ctx)).toBe(expected);
+      expect(findPii(sanitizeNote(note, ctx), ctx)).toEqual([]);
+    });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Bypass attempts                                                     */
+/* ------------------------------------------------------------------ */
+
+describe("scrubText — bypass attempts", () => {
+  // Decision: targeted normalization, not full-string NFKC. Full-width ASCII,
+  // small forms, and math alphanumerics are folded to ASCII; Hangul
+  // compatibility jamo (ㅠ, ㅋ) and units (㎏, ℃) are left alone.
+  it.each([
+    ["full-width digits", "０１０-１２３４-５６７８", "[phone]"],
+    ["full-width email", "ｊａｎｅ＠ｅｘａｍｐｌｅ．ｃｏｍ", "[email]"],
+    ["math bold digits", "𝟎𝟏𝟎-𝟏𝟐𝟑𝟒-𝟓𝟔𝟕𝟖", "[phone]"],
+    ["zero-width space in email", "ja\u200Bne@example.com", "[email]"],
+    ["zero-width space in phone", "010\u200B-1234-\u200B5678", "[phone]"],
+    ["BOM and word joiner in phone", "\uFEFF010\u20601234\u20605678", "[phone]"],
+    ["zero-width space in clinic name", "가상\u200B테스트한의원", "[clinic]"],
+    ["phone with spaces", "010 1234 5678", "[phone]"],
+    ["phone with NBSP and ideographic space", "010\u00A01234\u3000 5678", "[phone]"],
+    ["uppercase email", "JANE@EXAMPLE.COM", "[email]"],
+  ])("%s", (_label, input, expected) => {
+    expect(scrubText(input, CLINIC_CTX)).toBe(expected);
+  });
+
+  it("folds full-width health text to ASCII without changing its meaning", () => {
+    expect(scrubText("３７．２도")).toBe("37.2도");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Known residuals (pinned so any change is deliberate)                */
+/* ------------------------------------------------------------------ */
+
+describe("scrubText — documented heuristic trade-offs", () => {
+  it.each([
+    ["ambiguous pronoun/surname before a title", "이 선생님이 좋음", "[person] 선생님이 좋음"],
+    ["word + 님 shaped like a name", "고양이님", "[person]님"],
+    ["herb + 씨 shaped like a name", "구기자씨", "[person]씨"],
+  ])("over-redacts (privacy-leaning): %s", (_label, input, expected) => {
+    expect(scrubText(input)).toBe(expected);
+  });
+
+  it.each([
+    ["given name only + 씨", "지영씨"],
+    ["facility name separated by a space", "푸른숲 한의원"],
+    ["English name without a title", "Jane Smith called"],
+    ["lowercase English facility", "the Mayo clinic"],
+    ["ctx name boundary", "Janet Roe"],
+    ["ctx name boundary (ASCII)", "Annual checkup"],
+  ])("not redacted without ctx (false negative): %s", (_label, input) => {
+    expect(scrubText(input, PERSON_CTX)).toBe(input);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* buildScrubContext                                                   */
+/* ------------------------------------------------------------------ */
+
+describe("buildScrubContext", () => {
+  it("trims, dedupes (case/whitespace-insensitive), and skips empty values", () => {
+    const ctx = buildScrubContext([
+      { clinicName: ` ${SYNTHETIC_CLINIC_NAME} ` },
+      { clinicName: SYNTHETIC_CLINIC_NAME },
+      { clinicName: null },
+      { clinicName: "   " },
+      { clinicName: "" },
+      { clinicName: "가상 테스트 한의원" },
+      { clinicName: "Seoul Clinic" },
+      { clinicName: "SEOUL clinic" },
+    ]);
+    expect(ctx).toEqual({ clinicNames: [SYNTHETIC_CLINIC_NAME, "Seoul Clinic"], personNames: [] });
+  });
+
+  it("merges extra names after regimen names", () => {
+    const ctx = buildScrubContext([{ clinicName: "A Clinic" }], {
+      clinicNames: ["B Clinic", " a clinic "],
+      personNames: [" Jane ", "", "jane", "박지영"],
+    });
+    expect(ctx).toEqual({ clinicNames: ["A Clinic", "B Clinic"], personNames: ["Jane", "박지영"] });
+  });
+
+  it("accepts extra without clinicNames and no regimens", () => {
+    expect(buildScrubContext([], { personNames: ["Jane"] })).toEqual({ clinicNames: [], personNames: ["Jane"] });
+    expect(buildScrubContext([])).toEqual({ clinicNames: [], personNames: [] });
+  });
+
+  it("ignores names shorter than 2 characters when scrubbing", () => {
+    expect(scrubText("한약 A", { clinicNames: ["한", "A", " "], personNames: [] })).toBe("한약 A");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* toLlmRegimenSummary                                                 */
+/* ------------------------------------------------------------------ */
+
+const REGIMEN: Regimen = {
+  id: "123e4567-e89b-42d3-a456-426614174000",
+  type: "han_yak",
+  label: `${SYNTHETIC_CLINIC_NAME} 한약 Batch #1`,
+  clinicName: SYNTHETIC_CLINIC_NAME,
+  focusTags: ["warmth", "가상 테스트 한의원 추천", "Dr. Kim pick", "Jane Roe tip"],
+  startedAt: "2026-10-07",
+  endedAt: "2026-11-05",
+  isBaselinePillStop: false,
+  notes: "김원장님 010-1234-5678",
+  createdAt: "2026-10-07T01:02:03.000Z",
+};
+
+describe("toLlmRegimenSummary", () => {
+  it("drops id, clinicName, notes, createdAt and scrubs label + focusTags", () => {
+    expect(RegimenSchema.parse(REGIMEN)).toEqual(REGIMEN);
+    const summary = toLlmRegimenSummary(REGIMEN, PERSON_CTX);
+    expect(Object.keys(summary).sort()).toEqual([
+      "endedAt",
+      "focusTags",
+      "isBaselinePillStop",
+      "label",
+      "startedAt",
+      "type",
+    ]);
+    expect(summary).toEqual({
+      type: "han_yak",
+      label: "[clinic] 한약 Batch #1",
+      focusTags: ["warmth", "[clinic] 추천", "Dr. [person] pick", "[person] tip"],
+      startedAt: "2026-10-07",
+      endedAt: "2026-11-05",
+      isBaselinePillStop: false,
+    });
+    expect(RegimenSummarySchema.parse(summary)).toEqual(summary);
+    const json = JSON.stringify(summary);
+    for (const leak of [SYNTHETIC_CLINIC_NAME, REGIMEN.id, "010-1234-5678", "Kim", "Jane"]) expect(json).not.toContain(leak);
+    expect(findPii(summary, buildScrubContext([REGIMEN], PERSON_CTX))).toEqual([]);
+  });
+
+  it("redacts the regimen's own clinicName even without a ctx", () => {
+    expect(toLlmRegimenSummary(REGIMEN).label).toBe("[clinic] 한약 Batch #1");
+  });
+
+  it("leaves clean labels untouched", () => {
+    const pill: Regimen = {
+      ...REGIMEN,
+      type: "western_med",
+      label: "Oral Contraceptive (Stopped)",
+      clinicName: null,
+      focusTags: [],
+      isBaselinePillStop: true,
+      notes: null,
+    };
+    expect(toLlmRegimenSummary(pill)).toEqual({
+      type: "western_med",
+      label: "Oral Contraceptive (Stopped)",
+      focusTags: [],
+      startedAt: "2026-10-07",
+      endedAt: "2026-11-05",
+      isBaselinePillStop: true,
+    });
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* sanitizeWindowStats                                                 */
+/* ------------------------------------------------------------------ */
+
+const PILL_SUMMARY: RegimenSummary = {
+  type: "western_med",
+  label: "Oral Contraceptive (Stopped)",
+  focusTags: [],
+  startedAt: "2025-10-27",
+  endedAt: "2026-10-02",
+  isBaselinePillStop: true,
+};
+const BATCH1_SUMMARY: RegimenSummary = {
+  type: "han_yak",
+  label: "한약 Batch #1 (Dr. Kim)",
+  focusTags: ["circulation", "warmth"],
+  startedAt: "2026-10-07",
+  endedAt: "2026-11-05",
+  isBaselinePillStop: false,
+};
+const BATCH2_SUMMARY: RegimenSummary = {
+  type: "han_yak",
+  label: `${SYNTHETIC_CLINIC_NAME} 한약 Batch #2`,
+  focusTags: ["warmth", "김원장님 추천"],
+  startedAt: "2026-11-06",
+  endedAt: null,
+  isBaselinePillStop: false,
+};
+
+const STATS: WindowStats = deepFreeze({
+  dateFrom: "2026-11-01",
+  dateTo: "2026-11-30",
+  totalDaysInWindow: 30,
+  daysLogged: 21,
+  daysWithoutNaturalBleed: 59,
+  anchorType: "pill_stop",
+  anchorDate: "2026-10-02",
+  guardrailLevel: "none",
+  hanYakAdherence: { daysWithAnyDose: 18, daysWithFullTwoDoses: 9, totalPouchesLogged: 28 },
+  energyDistribution: { low: 4, steady: 10, good: 5 },
+  cycleEvents: [
+    { date: "2026-11-12", signal: "spotting" },
+    { date: "2026-11-13", signal: "cramps" },
+  ],
+  constitutionalTrends: {
+    firstHalf: {
+      dateFrom: "2026-11-01",
+      dateTo: "2026-11-15",
+      totalDays: 15,
+      daysLogged: 10,
+      coldHandsFeet: 6,
+      lowerAbdomenCold: 4,
+      digestionGood: 2,
+      sleepGood: 3,
+      bloating: 3,
+      pelvicTwinge: 1,
+    },
+    secondHalf: {
+      dateFrom: "2026-11-16",
+      dateTo: "2026-11-30",
+      totalDays: 15,
+      daysLogged: 11,
+      coldHandsFeet: 3,
+      lowerAbdomenCold: 2,
+      digestionGood: 5,
+      sleepGood: 4,
+      bloating: 1,
+      pelvicTwinge: 1,
+    },
+    delta: { coldHandsFeet: -3, lowerAbdomenCold: -2, digestionGood: 3, sleepGood: 1, bloating: -2, pelvicTwinge: 0 },
+    rateDelta: {
+      coldHandsFeet: -0.33,
+      lowerAbdomenCold: -0.22,
+      digestionGood: 0.25,
+      sleepGood: 0.06,
+      bloating: -0.21,
+      pelvicTwinge: null,
+    },
+  },
+  supplementDays: [
+    { name: "Inositol", days: 9 },
+    { name: `${SYNTHETIC_CLINIC_NAME} tea`, days: 2 },
+    { name: "Vitamin D", days: 2 },
+  ],
+  activeRegimens: [PILL_SUMMARY, BATCH2_SUMMARY],
+  regimenChanges: [
+    { date: "2026-11-05", kind: "ended", regimen: BATCH1_SUMMARY },
+    { date: "2026-11-06", kind: "started", regimen: BATCH2_SUMMARY },
+  ],
+} satisfies WindowStats);
+
+const STATS_CTX = buildScrubContext([{ clinicName: SYNTHETIC_CLINIC_NAME }]);
+
+describe("sanitizeWindowStats", () => {
+  it("returns a deep copy with only free-text fields scrubbed", () => {
+    expect(WindowStatsSchema.parse(STATS)).toEqual(STATS);
+    const before = JSON.stringify(STATS);
+    const out = sanitizeWindowStats(STATS, STATS_CTX);
+
+    const expected = structuredClone(STATS) as WindowStats;
+    expected.supplementDays[1].name = "[clinic] tea";
+    expected.activeRegimens[1].label = "[clinic] 한약 Batch #2";
+    expected.activeRegimens[1].focusTags = ["warmth", "[person]원장님 추천"];
+    expected.regimenChanges[0].regimen.label = "한약 Batch #1 (Dr. [person])";
+    expected.regimenChanges[1].regimen.label = "[clinic] 한약 Batch #2";
+    expected.regimenChanges[1].regimen.focusTags = ["warmth", "[person]원장님 추천"];
+    expect(out).toEqual(expected);
+
+    expect(JSON.stringify(STATS)).toBe(before);
+    expect(out).not.toBe(STATS);
+    expect(out.hanYakAdherence).not.toBe(STATS.hanYakAdherence);
+    expect(out.cycleEvents).not.toBe(STATS.cycleEvents);
+    expect(out.cycleEvents[0]).not.toBe(STATS.cycleEvents[0]);
+    expect(out.constitutionalTrends.firstHalf).not.toBe(STATS.constitutionalTrends.firstHalf);
+    expect(out.constitutionalTrends.rateDelta).not.toBe(STATS.constitutionalTrends.rateDelta);
+    expect(out.activeRegimens[0]).not.toBe(STATS.activeRegimens[0]);
+    expect(out.activeRegimens[0].focusTags).not.toBe(STATS.activeRegimens[0].focusTags);
+    expect(out.regimenChanges[0].regimen).not.toBe(STATS.regimenChanges[0].regimen);
+
+    expect(WindowStatsSchema.parse(out)).toEqual(out);
+    expect(JSON.stringify(out)).not.toContain(SYNTHETIC_CLINIC_NAME);
+  });
+
+  it("drops unknown keys, such as a stray clinicName, from every nested object", () => {
+    const polluted = {
+      ...STATS,
+      userId: "00000000-0000-0000-0000-000000000001",
+      activeRegimens: [{ ...BATCH2_SUMMARY, id: REGIMEN.id, clinicName: SYNTHETIC_CLINIC_NAME, notes: "x" }],
+      regimenChanges: [],
+    } as unknown as WindowStats;
+    const out = sanitizeWindowStats(polluted);
+    expect(Object.keys(out)).not.toContain("userId");
+    expect(Object.keys(out.activeRegimens[0]).sort()).toEqual(Object.keys(PILL_SUMMARY).sort());
+    expect(JSON.stringify(out)).not.toContain(SYNTHETIC_CLINIC_NAME);
+    expect(findPii(out)).toEqual([]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* sanitizeDayContext                                                  */
+/* ------------------------------------------------------------------ */
+
+const LOG: DailyLog = deepFreeze({
+  logDate: "2026-11-30",
+  hanYakDoses: 1,
+  cycleSignal: "cramps",
+  energyLevel: 2,
+  bodySignals: {
+    cold_hands_feet: true,
+    lower_abdomen_cold: false,
+    digestion: "poor",
+    sleep: "ok",
+    bloating: true,
+    pelvic_twinge: true,
+    acne_flare: false,
+    mood: "김원장님 말씀에 안심 010-1234-5678",
+  },
+  supplementsTaken: ["Inositol", `${SYNTHETIC_CLINIC_NAME} tea`],
+  rawNote: `  ${SYNTHETIC_CLINIC_NAME} 다녀옴,\n\n 저녁 한약도 먹음  `,
+  llmParsedJson: {
+    han_yak_count: 1,
+    han_yak_scope: "additional",
+    cycle_signal: "cramps",
+    energy_level: 2,
+    body_signals: { pelvic_twinge: true },
+    supplements_taken: [],
+    confidence_note: null,
+  },
+  userVerified: false,
+  createdAt: "2026-11-30T10:00:00.000Z",
+  updatedAt: "2026-11-30T12:00:00.000Z",
+} satisfies DailyLog);
+
+describe("sanitizeDayContext", () => {
+  it("maps null to null", () => {
+    expect(sanitizeDayContext(null, STATS_CTX)).toBeNull();
+  });
+
+  it("maps fields, scrubs mood / supplements / priorNote, and adds no extra keys", () => {
+    expect(DailyLogSchema.parse(LOG)).toEqual(LOG);
+    const out = sanitizeDayContext(LOG, STATS_CTX);
+    expect(out).toEqual({
+      hanYakDoses: 1,
+      cycleSignal: "cramps",
+      energyLevel: 2,
+      bodySignals: {
+        cold_hands_feet: true,
+        lower_abdomen_cold: false,
+        digestion: "poor",
+        sleep: "ok",
+        bloating: true,
+        pelvic_twinge: true,
+        acne_flare: false,
+        mood: "[person]원장님 말씀에 안심 [phone]",
+      },
+      supplementsTaken: ["Inositol", "[clinic] tea"],
+      priorNote: "[clinic] 다녀옴, 저녁 한약도 먹음",
+    });
+    expect(Object.keys(out ?? {}).sort()).toEqual([
+      "bodySignals",
+      "cycleSignal",
+      "energyLevel",
+      "hanYakDoses",
+      "priorNote",
+      "supplementsTaken",
+    ]);
+    const json = JSON.stringify(out);
+    for (const leak of ["2026-11-30", "llmParsedJson", "userVerified", "createdAt", SYNTHETIC_CLINIC_NAME, "010-1234-5678"]) {
+      expect(json).not.toContain(leak);
+    }
+  });
+
+  it("returns priorNote null for a missing or blank note and drops unknown body-signal keys", () => {
+    const sparse = {
+      ...LOG,
+      hanYakDoses: null,
+      cycleSignal: "none",
+      energyLevel: null,
+      bodySignals: { clinic_name: SYNTHETIC_CLINIC_NAME },
+      supplementsTaken: [],
+      rawNote: null,
+    } as unknown as DailyLog;
+    expect(sanitizeDayContext(sparse)).toEqual({
+      hanYakDoses: null,
+      cycleSignal: "none",
+      energyLevel: null,
+      bodySignals: {},
+      supplementsTaken: [],
+      priorNote: null,
+    });
+    expect(sanitizeDayContext({ ...sparse, rawNote: " \n\t " })?.priorNote).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* findPii / assertNoPii                                               */
+/* ------------------------------------------------------------------ */
+
+const FIND_CTX: ScrubContext = { clinicNames: [SYNTHETIC_CLINIC_NAME], personNames: ["Jane Roe"] };
+
+describe("findPii", () => {
+  it.each([
+    ["email", "jane.doe@example.com", "email"],
+    ["phone", "010-1234-5678", "phone"],
+    ["uuid", "123e4567-e89b-12d3-a456-426614174000", "uuid"],
+    ["hyphenless uuid", "0123456789abcdef0123456789abcdef", "uuid"],
+    ["rrn", "900101-1234567", "rrn"],
+    ["link", "https://example.com/a", "link"],
+    ["known clinic", "가상 테스트 한의원", "known_clinic"],
+    ["known person", "jane roe", "known_person"],
+    ["KR address", "테헤란로 123", "address"],
+    ["US address", "123 Main St", "address"],
+  ])("detects %s without returning the value", (_label, value, category) => {
+    const result = findPii({ note: `x ${value} y` }, FIND_CTX);
+    expect(result).toEqual([category]);
+    expect(JSON.stringify(result)).not.toContain(value);
+  });
+
+  it("walks nested arrays and objects and returns sorted unique categories", () => {
+    const payload = {
+      a: [{ b: [{ c: "010-1234-5678" }, "jane@x.com"] }],
+      d: { e: { f: ["010 9999 8888", "https://x.kr"] } },
+    };
+    expect(findPii(payload)).toEqual(["email", "link", "phone"]);
+  });
+
+  it.each(FORBIDDEN_PAYLOAD_KEYS.map((k) => [k]))("reports forbidden key %s by name", (key) => {
+    const result = findPii({ deep: [{ [key]: null }] });
+    expect(result).toEqual([`forbidden_key:${key}`]);
+  });
+
+  it("matches forbidden keys case-insensitively and reports the canonical name", () => {
+    expect(findPii({ UserId: "x", CLINIC_NAME: "y", Notes: "z" })).toEqual([
+      "forbidden_key:clinic_name",
+      "forbidden_key:notes",
+      "forbidden_key:userId",
+    ]);
+  });
+
+  it("scans object keys and numbers too", () => {
+    expect(findPii({ "jane@x.com": 1 })).toEqual(["email"]);
+    expect(findPii({ n: 9001011234567 })).toEqual(["rrn"]);
+    expect(findPii(9001011234567n)).toEqual(["rrn"]);
+  });
+
+  it.each([
+    ["empty object", {}],
+    ["empty array", []],
+    ["null", null],
+    ["undefined", undefined],
+    ["boolean", true],
+    ["number", 42.5],
+    ["empty string", ""],
+    ["placeholders only", "[clinic] [person]원장님 [phone] [email] [address] [id] [link]"],
+    ["SPEC hints", SPEC_MAPPING_HINTS],
+    ["health numbers", HEALTH_NUMBERS_AND_DATES],
+    ["heuristic-only categories are scrub-only", "푸른숲한의원 김원장님"],
+    ["clean window stats", sanitizeWindowStats(STATS, STATS_CTX)],
+  ])("returns [] for %s", (_label, payload) => {
+    expect(findPii(payload, FIND_CTX)).toEqual([]);
+  });
+
+  it("handles cyclic payloads", () => {
+    const a: Record<string, unknown> = { ok: "아침 한약만 먹음" };
+    a.self = a;
+    a.list = [a, { back: a }];
+    expect(findPii(a)).toEqual([]);
+  });
+
+  it("returns [] for an LLM payload built from sanitize output", () => {
+    const payload = {
+      stats: sanitizeWindowStats(STATS, STATS_CTX),
+      todaySoFar: sanitizeDayContext(LOG, STATS_CTX),
+      regimen: toLlmRegimenSummary(REGIMEN, PERSON_CTX),
+      note: sanitizeNote(`${SYNTHETIC_CLINIC_NAME} 김원장님 ${SYNTHETIC_PHONE} jane@x.com 테헤란로 123`, STATS_CTX),
+    };
+    expect(findPii(payload, { ...STATS_CTX, ...PERSON_CTX })).toEqual([]);
+  });
+
+  it("flags the raw (unsanitized) entities", () => {
+    expect(findPii({ stats: STATS, log: LOG, regimen: REGIMEN }, STATS_CTX)).toEqual([
+      "forbidden_key:clinicName",
+      "forbidden_key:id",
+      "forbidden_key:notes",
+      "known_clinic",
+      "phone",
+      "uuid",
+    ]);
+  });
+});
+
+describe("assertNoPii / PiiLeakError", () => {
+  it("throws PiiLeakError listing categories only", () => {
+    const secretEmail = "jane.doe@example.com";
+    const payload = { note: `call 010-1234-5678 or ${secretEmail}`, clinicName: SYNTHETIC_CLINIC_NAME };
+    let caught: unknown;
+    try {
+      assertNoPii(payload, FIND_CTX);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(PiiLeakError);
+    expect(caught).toBeInstanceOf(Error);
+    const error = caught as PiiLeakError;
+    expect(error.name).toBe("PiiLeakError");
+    expect(error.categories).toEqual(["email", "forbidden_key:clinicName", "known_clinic", "phone"]);
+    expect(error.message).toBe("PII detected in LLM payload: email, forbidden_key:clinicName, known_clinic, phone");
+    for (const leak of [secretEmail, "010-1234-5678", SYNTHETIC_CLINIC_NAME]) {
+      expect(error.message).not.toContain(leak);
+      expect(JSON.stringify(error.categories)).not.toContain(leak);
+    }
+  });
+
+  it("does not throw on clean input", () => {
+    expect(() => assertNoPii({ stats: sanitizeWindowStats(STATS, STATS_CTX), hint: "저녁 한약도 먹음" })).not.toThrow();
+  });
+
+  it("copies the categories array", () => {
+    const categories = ["phone"];
+    const error = new PiiLeakError(categories);
+    categories.push("email");
+    expect(error.categories).toEqual(["phone"]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* sanitizeNote                                                        */
+/* ------------------------------------------------------------------ */
+
+describe("sanitizeNote", () => {
+  it("collapses whitespace and trims", () => {
+    expect(sanitizeNote("  아침   한약만\n\n먹음 \u3000\t ")).toBe("아침 한약만 먹음");
+    expect(sanitizeNote("a \u200B b")).toBe("a b");
+    expect(sanitizeNote("   ")).toBe("");
+  });
+
+  it("scrubs before collapsing the final text", () => {
+    expect(sanitizeNote(`  ${SYNTHETIC_CLINIC_NAME}\n다녀옴  010\n1234\n5678 `, STATS_CTX)).toBe("[clinic] 다녀옴 [phone]");
+  });
+
+  it("keeps text at the cap unchanged", () => {
+    const text = "a".repeat(RAW_NOTE_MAX_CHARS);
+    expect(sanitizeNote(text)).toBe(text);
+  });
+
+  it("caps at RAW_NOTE_MAX_CHARS", () => {
+    const out = sanitizeNote("가".repeat(RAW_NOTE_MAX_CHARS + 10));
+    expect(out).toBe("가".repeat(RAW_NOTE_MAX_CHARS));
+  });
+
+  it("does not split a surrogate pair", () => {
+    const out = sanitizeNote(`${"a".repeat(RAW_NOTE_MAX_CHARS - 1)}😀b`);
+    expect(out).toBe("a".repeat(RAW_NOTE_MAX_CHARS - 1));
+  });
+
+  it("drops a placeholder the cap would split, and trims the cut", () => {
+    const out = sanitizeNote(`${"x".repeat(RAW_NOTE_MAX_CHARS - 4)} 010-1234-5678`);
+    expect(out).toBe("x".repeat(RAW_NOTE_MAX_CHARS - 4));
+  });
+
+  it("keeps a placeholder that ends exactly at the cap", () => {
+    const out = sanitizeNote(`${"x".repeat(RAW_NOTE_MAX_CHARS - 8)} 010-1234-5678extra`);
+    expect(out).toBe(`${"x".repeat(RAW_NOTE_MAX_CHARS - 8)} [phone]`);
+    expect(out.length).toBe(RAW_NOTE_MAX_CHARS);
+  });
+
+  it("keeps a bracket that is not a placeholder", () => {
+    const out = sanitizeNote(`${"x".repeat(RAW_NOTE_MAX_CHARS - 2)} [abc`);
+    expect(out).toBe(`${"x".repeat(RAW_NOTE_MAX_CHARS - 2)} [`);
+  });
+
+  it("scrubs the whole note before capping, so a cut never exposes partial PII", () => {
+    const out = sanitizeNote(`${"x".repeat(RAW_NOTE_MAX_CHARS - 6)} 010-1234-5678`);
+    expect(out).not.toMatch(/\d/);
+  });
+});
+
+describe("scrubText — performance guard", () => {
+  it.each([
+    ["long mixed note", "오늘 운동 30분 가상테스트한의원 원장님 Dr. Kim 010-1234-5678 테헤란로 123 서울시 강남구 jane@x.com ".repeat(300)],
+    ["long region chain", `${"서울 ".repeat(5000)}강남구`],
+    ["long whitespace before digits", `${" ".repeat(20000)}010`],
+    ["long capitalized words", `${"A ".repeat(10000)}Clinic`],
+    ["long Hangul run", `${"김".repeat(20000)}님`],
+  ])("%s finishes quickly", (_label, text) => {
+    const start = performance.now();
+    scrubText(text, CLINIC_CTX);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+});

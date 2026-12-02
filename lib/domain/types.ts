@@ -265,7 +265,12 @@ export type ComputeAmenorrheaState = (input: AmenorrheaInput) => AmenorrheaState
 
 const HalfWindowCountsSchema = z.object({
   dateFrom: IsoDateSchema,
-  dateTo: IsoDateSchema,
+  /**
+   * Unbounded calendar date: an empty first half (1-day window) uses the
+   * empty-range convention dateTo = dateFrom − 1, which may fall one day
+   * before IsoDateSchema's 1900-01-01 lower bound.
+   */
+  dateTo: z.iso.date(),
   totalDays: z.int().min(0),
   daysLogged: z.int().min(0),
   coldHandsFeet: z.int().min(0),

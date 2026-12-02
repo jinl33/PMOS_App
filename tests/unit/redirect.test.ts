@@ -57,6 +57,25 @@ describe("safeNextPath", () => {
     expect(safeNextPath("/timeline", "not an origin")).toBe("/");
   });
 
+  // Reviewer-suggested vectors (M2). Look-alike slashes are percent-encoded by
+  // the URL parser, so they stay a single same-origin path segment.
+  it.each([
+    ["full-width solidus", "/／evil", "/%EF%BC%8Fevil"],
+    ["division slash", "/∕evil", "/%E2%88%95evil"],
+    ["at-sign path", "/@evil", "/@evil"],
+    ["double-encoded //", "/%252F%252Fevil", "/%252F%252Fevil"],
+  ])("keeps %s as a same-origin path", (_label, raw, expected) => {
+    const out = safeNextPath(raw, ORIGIN);
+    expect(out).toBe(expected);
+    expect(out.startsWith("//")).toBe(false);
+    expect(new URL(out, ORIGIN).origin).toBe(ORIGIN);
+    expect(new URL(out, ORIGIN).host).toBe("localhost:3000");
+  });
+
+  it("rejects //u@evil (userinfo authority)", () => {
+    expect(safeNextPath("//u@evil", ORIGIN)).toBe("/");
+  });
+
   it("never returns a value starting with // or /\\", () => {
     const attempts = ["//a", "/\\a", "/%2F/a", "/%5C/a", "/./%2Fa", "/.//a", "/..//a", "/a/..//b", "/%2e//a"];
     for (const raw of attempts) {
