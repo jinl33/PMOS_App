@@ -156,7 +156,14 @@ export type BodySignalsPatch = z.infer<typeof BodySignalsPatchSchema>;
 /* ------------------------------------------------------------------ */
 
 export const ParsedNoteSchema = z.object({
-  han_yak_doses: HanYakDosesSchema.nullable().optional(),
+  /**
+   * Pouches the note itself mentions (any integer >= 0). Invalid values become
+   * null via .catch so they never reject the extraction; clamping is TypeScript's
+   * job (resolveHanYakDoses), never the LLM's.
+   */
+  han_yak_count: z.int().min(0).nullable().optional().catch(null),
+  /** "day_total" = whole-day amount; "additional" = on top of stored. Invalid → null. */
+  han_yak_scope: z.enum(["day_total", "additional"]).nullable().optional().catch(null),
   cycle_signal: CycleSignalSchema.nullable().optional(),
   energy_level: EnergyLevelSchema.nullable().optional(),
   body_signals: z.object({
@@ -351,9 +358,26 @@ export const WindowStatsSchema = z.object({
 });
 export type WindowStats = z.infer<typeof WindowStatsSchema>;
 
+/**
+ * 한약 dose resolution from a parsed note (SPEC §5.1 Option A). Pure.
+ * - day_total → clamp(count, 0, HAN_YAK_MAX_DOSES)
+ * - additional → Math.min(HAN_YAK_MAX_DOSES, (stored ?? 0) + count)
+ * - both null, or mismatched pair (one null) → stored unchanged (no-op)
+ * `changed` is true only when the returned value differs from `stored`.
+ */
+export type HanYakResolver = (
+  stored: number | null | undefined,
+  count: number | null | undefined,
+  scope: "day_total" | "additional" | null | undefined,
+) => { value: number | null; changed: boolean };
+
 export interface WindowStatsInput {
   dateFrom: IsoDate;
   dateTo: IsoDate;
+  /**
+   * Logs up to dateTo; may include logs before dateFrom (needed so the anchor,
+   * evaluated as of dateTo, can precede the window). Counts use in-window logs only.
+   */
   logs: ReadonlyArray<DailyLog>;
   /** All of the user's regimens; the function filters to the window itself. */
   regimens: ReadonlyArray<Regimen>;
@@ -470,8 +494,9 @@ export type QuickActionResponse = z.infer<typeof QuickActionResponseSchema>;
  * - rawNote is appended to any stored raw_note with "\n".
  * - Same-day context: the prompt includes a sanitize.ts-scrubbed "today so far"
  *   summary built from the stored row (at minimum hanYakDoses and the prior
- *   raw_note), and the LLM returns han_yak_doses as the updated DAILY TOTAL
- *   (stored 1 + "저녁 한약도 먹음" → 2).
+ *   raw_note) as classification context only.
+ * - hanYakDoses = resolveHanYakDoses(stored, han_yak_count, han_yak_scope)
+ *   (Option A; see HanYakResolver). Other parsed fields merge independently.
  * - llm_parsed_json = validated extraction; user_verified = false.
  * - LLM error/timeout/invalid JSON: persist rawNote anyway, status 'fallback',
  *   HTTP 200, message = PARSE_NOTE_FALLBACK_MESSAGE[language].

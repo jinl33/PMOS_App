@@ -106,7 +106,7 @@ Findings / Risks: one bullet per issue, or None
 ```
 
 ## Milestones
-- [ ] M1 Foundation, DB & Auth — `db:migrate` + `db:seed` clean (both scenarios); unauthenticated `/api/today` → 401; Shortcut bearer allowlist enforced
+- [x] M1 Foundation, DB & Auth — `db:migrate` + `db:seed` clean (both scenarios); unauthenticated `/api/today` → 401; Shortcut bearer allowlist enforced
 - [ ] M2 Domain + unit tests — amenorrhea, stats, sanitize; boundaries 74/75/89/90; anchor most-recent rule + tie-breaks; `npm test` 100% green
 - [ ] M3 CRUD + LLM routes — all `/api/*` incl. `/api/logs/quick`; provider mock|gemini|ollama; contract tests green under mock; build green
 - [ ] M4 PWA UI + blind E2E — 4 screens, manifest/SW, KR/EN, print CSS; lint, test, build, E2E all green

@@ -176,7 +176,15 @@ Input: { logDate: "YYYY-MM-DD", rawNote: string, existingLog?: PartialDailyLog }
 
 Behavior: Calls Gemini Structured Outputs (responseMimeType: "application/json", temperature: 0.1) using the strict schema below. Merges non-null extracted fields onto the day's daily_logs row without wiping manually tapped fields unless explicitly overridden, saves raw extraction to llm_parsed_json, sets user_verified = false, and returns the merged log so the UI can show lightweight confirmation chips.
 
-Same-day context (cumulative totals): before calling the LLM, the server builds a sanitized summary of the day's current state from the stored daily_logs row (source of truth; the client's existingLog is only a hint, and Shortcut bearer calls send none). At minimum it includes the current han_yak_doses and the existing raw_note (scrubbed by sanitize.ts), plus cycle_signal, energy_level, body_signals and supplements_taken when present. The prompt states that han_yak_doses must be the updated DAILY TOTAL. Example: stored han_yak_doses = 1 and the evening note "저녁 한약도 먹음" / "took evening pouch too" → return 2, not 1. The result is still clamped to 0–3 by zod.
+Same-day context: before calling the LLM, the server builds a sanitized summary of the day's current state from the stored daily_logs row (source of truth; the client's existingLog is only a hint, and Shortcut bearer calls send none). At minimum it includes the current han_yak_doses and the existing raw_note (scrubbed by sanitize.ts), plus cycle_signal, energy_level, body_signals and supplements_taken when present. The context only helps the LLM classify the note; it never asks the LLM to do arithmetic.
+
+한약 dose resolution (Option A — the LLM classifies, TypeScript computes; lib/domain/hanYak.ts resolveHanYakDoses):
+- The LLM returns han_yak_count (the number of pouches the note mentions, any integer >= 0) and han_yak_scope: "day_total" (the note states the whole day's total) | "additional" (the note adds pouches on top of what was already logged) | null.
+- day_total → han_yak_doses = clamp(han_yak_count, 0, 3).
+- additional → han_yak_doses = Math.min(3, (stored ?? 0) + han_yak_count). A missing stored value counts as 0.
+- Both null → keep stored. Mismatched pair (count without scope, or scope without count) → no-op that keeps stored, while every other parsed field still applies.
+- An out-of-range, non-integer or otherwise invalid han_yak_count or han_yak_scope never rejects the extraction: the invalid member becomes null (so the pair is a no-op), and the rest of the note still merges. Clamping happens only in TypeScript.
+- Examples: stored 1 + "저녁 한약도 먹음" → count 1, additional → 2. Stored 1 + "오늘 한약 두 번 다 먹음" → count 2, day_total → 2 (never 3). Stored 3 + "took another pouch" → additional → 3 (capped; the note is not dropped).
 
 Strict JSON Schema for Structured Outputs:
 
@@ -184,7 +192,8 @@ JSON
 {
   "type": "object",
   "properties": {
-    "han_yak_doses": { "type": "integer", "nullable": true, "minimum": 0, "maximum": 3 },
+    "han_yak_count": { "type": "integer", "nullable": true, "minimum": 0 },
+    "han_yak_scope": { "type": "string", "nullable": true, "enum": ["day_total", "additional"] },
     "cycle_signal": {
       "type": "string",
       "nullable": true,
@@ -217,11 +226,11 @@ You parse casual Korean, English, or mixed daily health notes for a PMOS/PCOS pa
 
 Extract only facts explicitly stated or unmistakably implied in the note. Set unmentioned fields to null (never guess).
 
-You receive "Today so far" (what is already logged for this date). For han_yak_doses, return the updated total for the whole day: add newly mentioned pouches to the existing count (e.g., existing 1 + "저녁 한약도 먹음" → 2). If the note does not mention 한약, return null so the existing value is kept.
+You receive "Today so far" (what is already logged for this date) only as context. Never add, subtract, or total numbers yourself. For 한약, report how many pouches the note itself mentions in han_yak_count, and set han_yak_scope to "day_total" when the note states the whole day's amount ("only", "both", "none today", "두 번 다", "만") or "additional" when it adds to what was already taken ("too", "also", "another", "도", "더"). If the note does not mention 한약, set both to null.
 
 Mapping hints:
 
-"아침 한약만 먹음" / "took 1 pouch" → han_yak_doses: 1; "한약 두 번 다 먹음" → han_yak_doses: 2; "오늘 한약 못 먹음" → han_yak_doses: 0.
+"아침 한약만 먹음" → han_yak_count: 1, han_yak_scope: "day_total"; "한약 두 번 다 먹음" → 2, "day_total"; "오늘 한약 못 먹음" → 0, "day_total"; "저녁 한약도 먹음" / "took evening pouch too" → 1, "additional"; "took 1 pouch" (no "only"/"too") → 1, "additional".
 
 "피곤함" / "exhausted" → energy_level: 1; "괜찮음" → energy_level: 2; "컨디션 좋음" → energy_level: 3.
 
@@ -446,7 +455,9 @@ Adherence math and first-half vs. second-half constitutional trend deltas.
 
 PII scrubbing of clinic names, personal names, emails, and phone numbers.
 
-Exit Gate: npm test passes 100% of unit tests.
+한약 dose resolution (resolveHanYakDoses): day_total / additional / null stored / clamping / mismatched and invalid pairs.
+
+Exit Gate: npm test passes 100% of unit tests, and `npm run test:coverage` reports 100% line/branch/function coverage for lib/domain/*.ts (except types.ts) and lib/ai/sanitize.ts.
 
 Milestone 3: Core CRUD APIs & Light LLM Routes
 Build /api/today, /api/logs, /api/logs/[date], /api/logs/quick, /api/regimens, and /api/export.
@@ -495,4 +506,5 @@ Commit discipline: Keep changes cleanly separated by Milestone (1 through 4) and
 - API JSON is camelCase; `bodySignals` inner keys and the LLM extraction schema stay snake_case. Shared contracts live in lib/domain/types.ts.
 - Changing APP_PASSCODE (or SESSION_SECRET) invalidates every existing session cookie.
 - WindowStats exposes per-logged-day `rateDelta` for constitutional trends; briefs describe trends with it, not raw count deltas.
-- /api/parse-note sends a sanitized "today so far" summary (at minimum han_yak_doses and the existing raw_note) built from the stored row, so later notes return cumulative daily totals (1 + "저녁 한약도 먹음" → 2).
+- /api/parse-note sends a sanitized "today so far" summary (at minimum han_yak_doses and the existing raw_note) built from the stored row, as classification context only.
+- 한약 from notes (Option A, owner-approved): the LLM returns han_yak_count (integer >= 0) + han_yak_scope ("day_total" | "additional" | null); TypeScript computes day_total → clamp(n, 0, 3), additional → Math.min(3, (stored ?? 0) + n); mismatched or invalid pairs are a no-op that keeps stored while other parsed fields still apply.
