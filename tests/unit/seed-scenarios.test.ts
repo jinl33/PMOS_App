@@ -100,10 +100,11 @@ describe.each(SCENARIO_NAMES)("seed scenario %s", (name) => {
     expect(count(1) + count(2)).toBeGreaterThan(dosed.length * 0.75);
   });
 
-  it("has 2–3 cramps/spotting days", () => {
+  it("has exactly 3 cramps/spotting days (2 cramps, 1 spotting)", () => {
     const events = s.logs.filter((l) => l.cycleSignal === "cramps" || l.cycleSignal === "spotting");
-    expect(events.length).toBeGreaterThanOrEqual(2);
-    expect(events.length).toBeLessThanOrEqual(3);
+    expect(events).toHaveLength(3);
+    expect(events.filter((l) => l.cycleSignal === "cramps")).toHaveLength(2);
+    expect(events.filter((l) => l.cycleSignal === "spotting")).toHaveLength(1);
   });
 
   it("uses only allowed body_signals keys", () => {
@@ -134,6 +135,7 @@ describe.each(SCENARIO_NAMES)("seed scenario %s", (name) => {
     expect(notes.filter((n) => n.includes(SYNTHETIC_CLINIC_NAME))).toHaveLength(1);
     expect(notes.filter((n) => n.includes(SYNTHETIC_PHONE))).toHaveLength(1);
     expect(SYNTHETIC_PHONE).toBe("010-0000-0000");
+    expect(SYNTHETIC_CLINIC_NAME).toBe("가상테스트한의원");
   });
 
   it("is reproducible apart from the date shift", () => {

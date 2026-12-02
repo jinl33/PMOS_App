@@ -71,23 +71,83 @@ export function summarizeZodIssues(issues: ReadonlyArray<z.core.$ZodIssue>): str
 
 export type ParseResult<T> = { ok: true; data: T } | { ok: false; response: NextResponse<ApiError> };
 
+/** True when the Content-Type media type is application/json (parameters such as charset allowed). */
+export function isJsonContentType(contentType: string | null): boolean {
+  if (!contentType) return false;
+  return contentType.split(";", 1)[0].trim().toLowerCase() === "application/json";
+}
+
+type CappedRead = { ok: true; text: string } | { ok: false; reason: "too_large" | "unreadable" };
+
 /**
- * Reads and validates a JSON body. Invalid JSON, an oversized body, or a schema
- * failure → 400 validation_error with a value-free summary.
+ * Reads the body as UTF-8, aborting as soon as more than `maxBytes` arrive.
+ * Covers chunked bodies that carry no Content-Length.
+ */
+async function readBodyCapped(request: Request, maxBytes: number): Promise<CappedRead> {
+  if (!request.body) return { ok: true, text: "" };
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, reason: "too_large" };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return { ok: true, text: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  }
+}
+
+/**
+ * Reads and validates a JSON body. Error responses never echo submitted values.
+ * - Content-Type other than application/json → 415 (CSRF hardening: a
+ *   cross-site text/plain or form post never parses).
+ * - Content-Length over MAX_JSON_BODY_BYTES → 413 without reading the body;
+ *   a body that grows past the cap while streaming → 413 as well.
+ * - Unreadable / non-UTF-8 / invalid JSON / schema failure → 400.
+ * All use ApiError code `validation_error`.
  */
 export async function parseJsonBody<S extends z.ZodType>(
   request: Request,
   schema: S,
 ): Promise<ParseResult<z.output<S>>> {
-  let text: string;
-  try {
-    text = await request.text();
-  } catch {
-    return { ok: false, response: jsonError("validation_error", "Could not read request body", 400) };
+  if (!isJsonContentType(request.headers.get("content-type"))) {
+    return { ok: false, response: jsonError("validation_error", "Content-Type must be application/json", 415) };
   }
-  if (new TextEncoder().encode(text).length > MAX_JSON_BODY_BYTES) {
-    return { ok: false, response: jsonError("validation_error", "Request body is too large", 400) };
+
+  const declaredLength = Number(request.headers.get("content-length") ?? "");
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_JSON_BODY_BYTES) {
+    return { ok: false, response: jsonError("validation_error", "Request body is too large", 413) };
   }
+
+  const body = await readBodyCapped(request, MAX_JSON_BODY_BYTES);
+  if (!body.ok) {
+    return {
+      ok: false,
+      response:
+        body.reason === "too_large"
+          ? jsonError("validation_error", "Request body is too large", 413)
+          : jsonError("validation_error", "Request body must be valid JSON", 400),
+    };
+  }
+  const text = body.text;
 
   let json: unknown;
   try {

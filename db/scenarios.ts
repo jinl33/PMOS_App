@@ -10,7 +10,7 @@
  * - Logs cover today−N … today−1; today stays empty for the E2E check-in.
  * - ~70% of days are logged; many logs are partial.
  * - han_yak_doses only inside 한약 batch dates; exactly one day holds 3.
- * - Exactly 3 cramps/spotting days.
+ * - Exactly 3 cramps/spotting days (2 cramps, 1 spotting).
  * - 8 casual raw notes: exactly one names the clinic, exactly one has the fake phone.
  */
 import type { BodySignals, CycleSignal, IsoDate, Quality, RegimenType } from "../lib/domain/types";
@@ -25,7 +25,7 @@ export function isScenarioName(value: string): value is ScenarioName {
 }
 
 /** Synthetic PII fixtures for the scrubber tests in M2/M3. */
-export const SYNTHETIC_CLINIC_NAME = "푸른숲한의원";
+export const SYNTHETIC_CLINIC_NAME = "가상테스트한의원";
 export const SYNTHETIC_PHONE = "010-0000-0000";
 
 export const LOGGED_DAY_RATIO = 0.7;

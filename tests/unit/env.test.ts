@@ -1,5 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EnvError, getAppEnv, getDbEnv, getEnv, getLoginEnv, getShortcutEnv } from "@/lib/server/env";
+import {
+  APP_PASSCODE_PLACEHOLDER,
+  EnvError,
+  getAppEnv,
+  getDbEnv,
+  getEnv,
+  getLoginEnv,
+  getSessionEnv,
+  getShortcutEnv,
+} from "@/lib/server/env";
 
 const VALID = {
   DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/pmos_tracker",
@@ -43,6 +52,28 @@ describe("env accessors", () => {
     expect(getDbEnv().DATABASE_URL).toBe(VALID.DATABASE_URL);
     expect(getAppEnv().DEFAULT_USER_ID).toBe(VALID.DEFAULT_USER_ID);
     expect(() => getLoginEnv()).toThrow(/APP_PASSCODE is required/);
+  });
+
+  it("rejects the published .env.example passcode placeholder without echoing it", () => {
+    expect(APP_PASSCODE_PLACEHOLDER).toBe("change-me-at-least-8-chars");
+    vi.stubEnv("APP_PASSCODE", APP_PASSCODE_PLACEHOLDER);
+    for (const accessor of [getLoginEnv, getSessionEnv, getEnv]) {
+      expect(accessor).toThrow(EnvError);
+      expect(accessor).toThrow(/APP_PASSCODE must be changed from the \.env\.example placeholder/);
+      expect(accessor).not.toThrow(new RegExp(APP_PASSCODE_PLACEHOLDER));
+    }
+    // DB scripts are unaffected.
+    expect(getDbEnv().DATABASE_URL).toBe(VALID.DATABASE_URL);
+  });
+
+  it("session env includes APP_PASSCODE (part of the cookie key)", () => {
+    expect(getSessionEnv()).toEqual({
+      SESSION_SECRET: VALID.SESSION_SECRET,
+      APP_PASSCODE: VALID.APP_PASSCODE,
+      DEFAULT_USER_ID: VALID.DEFAULT_USER_ID,
+    });
+    vi.stubEnv("APP_PASSCODE", undefined);
+    expect(getSessionEnv).toThrow(/APP_PASSCODE is required/);
   });
 
   it("treats a short or empty SHORTCUT_API_TOKEN as disabled (null)", () => {

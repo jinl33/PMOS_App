@@ -16,6 +16,8 @@ const SECRET_B = "b".repeat(64);
 const USER = "00000000-0000-0000-0000-000000000001";
 const OTHER_USER = "11111111-1111-4111-8111-111111111111";
 const SHORTCUT_TOKEN = "s".repeat(48);
+const PASSCODE_A = "correct horse battery staple";
+const PASSCODE_B = "a different passphrase";
 const NOW = Date.UTC(2026, 11, 1, 12, 0, 0);
 const DAY_MS = 86_400_000;
 
@@ -27,12 +29,19 @@ const fromB64url = (text: string) =>
     c.charCodeAt(0),
   );
 
-/** Signs an arbitrary payload exactly like the server does, to forge "validly signed" bad payloads. */
-async function signRaw(payload: unknown, secret = SECRET_A): Promise<string> {
-  const payloadPart = b64url(enc.encode(JSON.stringify(payload)));
-  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [
+/** Independent re-implementation of the key derivation: SESSION_SECRET + "\u0000" + hex(sha256(APP_PASSCODE)). */
+async function sessionKeyFor(secret: string, passcode: string): Promise<CryptoKey> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(passcode)));
+  const hex = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+  return crypto.subtle.importKey("raw", enc.encode(`${secret}\u0000${hex}`), { name: "HMAC", hash: "SHA-256" }, false, [
     "sign",
   ]);
+}
+
+/** Signs an arbitrary payload exactly like the server does, to forge "validly signed" bad payloads. */
+async function signRaw(payload: unknown, secret = SECRET_A, passcode = PASSCODE_A): Promise<string> {
+  const payloadPart = b64url(enc.encode(JSON.stringify(payload)));
+  const key = await sessionKeyFor(secret, passcode);
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(payloadPart)));
   return `${payloadPart}.${b64url(sig)}`;
 }
@@ -49,6 +58,7 @@ function request(path: string, init: { method?: string; cookie?: string; authori
 
 beforeEach(() => {
   vi.stubEnv("SESSION_SECRET", SECRET_A);
+  vi.stubEnv("APP_PASSCODE", PASSCODE_A);
   vi.stubEnv("DEFAULT_USER_ID", USER);
   vi.stubEnv("SHORTCUT_API_TOKEN", SHORTCUT_TOKEN);
 });
@@ -71,8 +81,28 @@ describe("session tokens", () => {
     expect(payload).toEqual(validPayload);
   });
 
-  it("matches an independently computed HMAC-SHA256 signature", async () => {
+  it("matches an independently computed HMAC-SHA256 signature (secret + passcode hash key)", async () => {
     await expect(createSessionToken(USER, NOW)).resolves.toBe(await signRaw(validPayload));
+    // A key from SESSION_SECRET alone (the old derivation) does not verify.
+    const payloadPart = b64url(enc.encode(JSON.stringify(validPayload)));
+    const secretOnly = await crypto.subtle.importKey("raw", enc.encode(SECRET_A), { name: "HMAC", hash: "SHA-256" }, false, [
+      "sign",
+    ]);
+    const sig = b64url(new Uint8Array(await crypto.subtle.sign("HMAC", secretOnly, enc.encode(payloadPart))));
+    await expect(verifySessionToken(`${payloadPart}.${sig}`, NOW)).resolves.toBeNull();
+  });
+
+  it("invalidates every token when APP_PASSCODE changes", async () => {
+    const token = await createSessionToken(USER, NOW);
+    vi.stubEnv("APP_PASSCODE", PASSCODE_B);
+    await expect(verifySessionToken(token, NOW)).resolves.toBeNull();
+    await expect(verifySessionToken(await signRaw(validPayload, SECRET_A, PASSCODE_A), NOW)).resolves.toBeNull();
+    const tokenB = await createSessionToken(USER, NOW);
+    await expect(verifySessionToken(tokenB, NOW)).resolves.toEqual({ userId: USER });
+
+    vi.stubEnv("APP_PASSCODE", PASSCODE_A);
+    await expect(verifySessionToken(token, NOW)).resolves.toEqual({ userId: USER });
+    await expect(verifySessionToken(tokenB, NOW)).resolves.toBeNull();
   });
 
   it("rejects a tampered payload", async () => {
@@ -182,6 +212,15 @@ describe("session tokens", () => {
     await expect(createSessionToken("admin", NOW)).rejects.toThrow();
   });
 
+  it("throws (fails closed) when APP_PASSCODE is missing or the published placeholder", async () => {
+    vi.stubEnv("APP_PASSCODE", undefined);
+    await expect(verifySessionToken("a.b", NOW)).rejects.toThrow(/APP_PASSCODE is required/);
+    await expect(createSessionToken(USER, NOW)).rejects.toThrow(/APP_PASSCODE/);
+    vi.stubEnv("APP_PASSCODE", "change-me-at-least-8-chars");
+    await expect(verifySessionToken("a.b", NOW)).rejects.toThrow(/APP_PASSCODE must be changed/);
+    await expect(verifySessionToken("a.b", NOW)).rejects.not.toThrow(/change-me-at-least-8-chars/);
+  });
+
   it("throws (fails closed) when SESSION_SECRET is too short", async () => {
     vi.stubEnv("SESSION_SECRET", "tiny-secret-value");
     await expect(verifySessionToken("a.b", NOW)).rejects.toThrow(/SESSION_SECRET/);
@@ -229,7 +268,8 @@ describe("isBearerAllowedRoute", () => {
   it.each([
     ["PUT", "/api/logs/2026-01-01"],
     ["PUT", "/api/logs/2026-12-01"],
-    ["PUT", "/api/logs/not-a-date-but-one-segment"],
+    ["PUT", "/api/logs/9999-99-99"],
+    ["PUT", "/api/logs/2026%2D12%2D01"],
     ["POST", "/api/parse-note"],
     ["POST", "/api/logs/quick"],
   ])("allows %s %s", (method, path) => {
@@ -242,6 +282,15 @@ describe("isBearerAllowedRoute", () => {
     ["PATCH", "/api/logs/2026-01-01"],
     ["DELETE", "/api/logs/2026-01-01"],
     ["put", "/api/logs/2026-01-01"],
+    ["PUT", "/api/logs/not-a-date-but-one-segment"],
+    ["PUT", "/api/logs/not-a-date"],
+    ["PUT", "/api/logs/2026-1-01"],
+    ["PUT", "/api/logs/2026-12-011"],
+    ["PUT", "/api/logs/20261201"],
+    ["PUT", "/api/logs/2026-12-01%20"],
+    ["PUT", "/api/logs/%202026-12-01"],
+    ["PUT", "/api/logs/2026-12-01%0A"],
+    ["PUT", "/api/logs/２０２６-12-01"],
     ["PUT", "/api/logs/quick"],
     ["PUT", "/api/logs/qu%69ck"],
     ["PUT", "/api/logs/%2F"],

@@ -19,6 +19,8 @@ export type DatabaseSslMode = (typeof DATABASE_SSL_MODES)[number];
 export const SHORTCUT_TOKEN_MIN_LENGTH = 32;
 export const SESSION_SECRET_MIN_LENGTH = 32;
 export const DEFAULT_APP_TIMEZONE = "Asia/Seoul";
+/** The published .env.example value. Never a valid passcode (treated as misconfiguration). */
+export const APP_PASSCODE_PLACEHOLDER = "change-me-at-least-8-chars";
 
 export class EnvError extends Error {
   constructor(message: string) {
@@ -37,7 +39,10 @@ const field = {
     (v) => (typeof v === "string" ? blankToUndefined(v.trim().toLowerCase()) : v),
     z.enum(DATABASE_SSL_MODES).default("auto"),
   ),
-  APP_PASSCODE: z.preprocess(blankToUndefined, z.string().min(1)),
+  APP_PASSCODE: z.preprocess(
+    blankToUndefined,
+    z.string().min(1).refine((v) => v !== APP_PASSCODE_PLACEHOLDER, "must be changed from the .env.example placeholder"),
+  ),
   SESSION_SECRET: z.preprocess(
     blankToUndefined,
     z.string().min(SESSION_SECRET_MIN_LENGTH, `must be at least ${SESSION_SECRET_MIN_LENGTH} characters`),
@@ -59,7 +64,12 @@ const field = {
 const EnvSchema = z.object(field);
 const DbEnvSchema = z.object({ DATABASE_URL: field.DATABASE_URL, DATABASE_SSL: field.DATABASE_SSL });
 const AppEnvSchema = z.object({ DEFAULT_USER_ID: field.DEFAULT_USER_ID, APP_TIMEZONE: field.APP_TIMEZONE });
-const SessionEnvSchema = z.object({ SESSION_SECRET: field.SESSION_SECRET, DEFAULT_USER_ID: field.DEFAULT_USER_ID });
+/** APP_PASSCODE is part of the session key, so changing it invalidates every cookie. */
+const SessionEnvSchema = z.object({
+  SESSION_SECRET: field.SESSION_SECRET,
+  APP_PASSCODE: field.APP_PASSCODE,
+  DEFAULT_USER_ID: field.DEFAULT_USER_ID,
+});
 const ShortcutEnvSchema = z.object({
   SHORTCUT_API_TOKEN: field.SHORTCUT_API_TOKEN,
   DEFAULT_USER_ID: field.DEFAULT_USER_ID,
@@ -112,7 +122,7 @@ export function getAppEnv(): AppEnv {
   return load("app", AppEnvSchema);
 }
 
-/** SESSION_SECRET + DEFAULT_USER_ID (cookie signing and verification). */
+/** SESSION_SECRET + APP_PASSCODE + DEFAULT_USER_ID (cookie signing and verification). */
 export function getSessionEnv(): SessionEnv {
   return load("session", SessionEnvSchema);
 }

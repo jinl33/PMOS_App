@@ -60,6 +60,9 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - Any `try/catch` in a route handler must call `unstable_rethrow(err)` (from `next/navigation`) first, so Next's internal control-flow errors are not swallowed. `withApiErrors` in `app/api/_lib/http.ts` already does this.
 - DB → DTO mapping: DATE columns are `YYYY-MM-DD` strings; TIMESTAMPTZ columns come back as JS `Date` → serialize with `toISOString()`. `regimens.focus_tags` and `regimens.is_baseline_pill_stop` are nullable in SQL → coalesce to `[]` / `false`.
 - `db:seed` refuses non-localhost hosts unless `--allow-remote` is passed. Never pass it against production.
+- Every `daily_logs` write sets `updated_at = now()` explicitly (brief cache depends on it; there is no trigger).
+- Cookie-authenticated mutations (POST/PUT/PATCH/DELETE) must also pass a same-origin check (`Origin` or `Sec-Fetch-Site`) as CSRF defense beyond SameSite=Lax. Bearer requests are exempt.
+- Unknown `/api/*` paths return ApiError JSON 404 (catch-all route, M3).
 
 ## LLM rules
 - Build payloads only from `lib/ai/sanitize.ts` output: no UUIDs, user_id, clinic_name, names, phones, emails, or addresses.
@@ -67,12 +70,15 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - The LLM never counts days, computes averages or adherence, picks dates, or sets guardrail levels. Those come from `lib/domain/`.
 - On any LLM error or timeout in `/api/parse-note`, still persist `raw_note` and return the calm fallback ("Note saved — tap tags manually if you'd like").
 - No diagnosis, no ovulation/bleed date prediction, no dosage advice in prompts or outputs.
+- `/api/parse-note` sends a sanitized "today so far" summary from the stored row (at minimum `han_yak_doses` and the prior `raw_note`). `han_yak_doses` from the LLM is the updated DAILY TOTAL. The mock provider must honor this, so a contract test proves stored 1 + "저녁 한약도 먹음" → 2.
 
 ## UI rules
 - Every user-facing string lives in `lib/i18n/strings.ts` (ko + en).
 - Zero-guilt: no red, no "late", no streak counters, no pregnancy prompts, no unchecked daily supplement lists (supplements stay inside the collapsed `+ Supplement` chip).
 - Terracotta `#C78A5B` is the only warning tint. Palette: bg `#FAF9F6`, card `#FFFFFF` / border `#E8E4DC`, primary `#557163`, text `#242826` / `#68706C`.
 - Tap targets ≥ 48px. Bottom nav: Today, Timeline, Briefs, Settings.
+- Pages/layouts that read the DB re-check the session themselves (shared `requirePageUser()` helper that redirects to /login); never rely on proxy alone.
+- Post-login redirects use `safeNextPath()` from `lib/auth/redirect.ts` only.
 
 ## Scope guard (V1)
 No pgvector, RAG, CV/OCR, OAuth providers, Python services, or cycle/ovulation prediction ML.

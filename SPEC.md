@@ -176,6 +176,8 @@ Input: { logDate: "YYYY-MM-DD", rawNote: string, existingLog?: PartialDailyLog }
 
 Behavior: Calls Gemini Structured Outputs (responseMimeType: "application/json", temperature: 0.1) using the strict schema below. Merges non-null extracted fields onto the day's daily_logs row without wiping manually tapped fields unless explicitly overridden, saves raw extraction to llm_parsed_json, sets user_verified = false, and returns the merged log so the UI can show lightweight confirmation chips.
 
+Same-day context (cumulative totals): before calling the LLM, the server builds a sanitized summary of the day's current state from the stored daily_logs row (source of truth; the client's existingLog is only a hint, and Shortcut bearer calls send none). At minimum it includes the current han_yak_doses and the existing raw_note (scrubbed by sanitize.ts), plus cycle_signal, energy_level, body_signals and supplements_taken when present. The prompt states that han_yak_doses must be the updated DAILY TOTAL. Example: stored han_yak_doses = 1 and the evening note "저녁 한약도 먹음" / "took evening pouch too" → return 2, not 1. The result is still clamped to 0–3 by zod.
+
 Strict JSON Schema for Structured Outputs:
 
 JSON
@@ -215,6 +217,8 @@ You parse casual Korean, English, or mixed daily health notes for a PMOS/PCOS pa
 
 Extract only facts explicitly stated or unmistakably implied in the note. Set unmentioned fields to null (never guess).
 
+You receive "Today so far" (what is already logged for this date). For han_yak_doses, return the updated total for the whole day: add newly mentioned pouches to the existing count (e.g., existing 1 + "저녁 한약도 먹음" → 2). If the note does not mention 한약, return null so the existing value is kept.
+
 Mapping hints:
 
 "아침 한약만 먹음" / "took 1 pouch" → han_yak_doses: 1; "한약 두 번 다 먹음" → han_yak_doses: 2; "오늘 한약 못 먹음" → han_yak_doses: 0.
@@ -230,7 +234,7 @@ Mapping hints:
 5.2 POST /api/briefs/weekly — Calm Weekly Reflection
 Input: { dateTo?: "YYYY-MM-DD", language?: "ko" | "en" } (defaults to trailing 7 days).
 
-Caching: Return existing row from generated_briefs if one was already generated for the same (brief_type, language, date_from, date_to) and no daily_logs row in the window has updated_at later than the brief's created_at (unless forceRegenerate: true). The same cache rule applies to /api/briefs/clinic.
+Caching: Return existing row from generated_briefs if one was already generated for the same (brief_type, language, date_from, date_to) and no daily_logs row in the window has updated_at later than the brief's created_at, and freshly recomputed WindowStats equal the stored computed_stats (this catches regimen edits) (unless forceRegenerate: true). Every daily_logs write sets updated_at = now(). The same cache rule applies to /api/briefs/clinic.
 
 Prompt Contract: Feed WindowStats + sanitized raw_note snippets. Instruct the LLM to write 2–3 calm, supportive sentences noting subtle shifts (e.g., energy, warmth, digestion, or consistency). Strictly forbid guilt language, period date predictions, or medical advice.
 
@@ -282,7 +286,7 @@ Touch Targets: Minimum 48px height for all daily check-in buttons; thumb-reachab
 Bilingual UI Toggle: Support instant KR / EN UI label switching stored in localStorage so both the partner (Korean or English) and clinicians can read comfortably.
 
 Core Screens (4 Routes)
-/login (Passcode Gate): Minimal 4-to-6-digit passcode entry; remembers device for 30 days via secure cookie.
+/login (Passcode Gate): Minimal passcode/passphrase entry (minimum 8 characters recommended; see §10); remembers device for 30 days via secure cookie. The post-login `next` redirect accepts same-origin paths only.
 
 / (Today — One-Screen 10-Second Check-In):
 
@@ -489,3 +493,6 @@ Commit discipline: Keep changes cleanly separated by Milestone (1 through 4) and
 - Next.js 16: route protection lives in proxy.ts (middleware.ts is deprecated); route handlers re-check auth.
 - generated_briefs gains a `language` column ('ko' | 'en', default 'ko') so a Korean and an English brief for the same window never collide in the cache.
 - API JSON is camelCase; `bodySignals` inner keys and the LLM extraction schema stay snake_case. Shared contracts live in lib/domain/types.ts.
+- Changing APP_PASSCODE (or SESSION_SECRET) invalidates every existing session cookie.
+- WindowStats exposes per-logged-day `rateDelta` for constitutional trends; briefs describe trends with it, not raw count deltas.
+- /api/parse-note sends a sanitized "today so far" summary (at minimum han_yak_doses and the existing raw_note) built from the stored row, so later notes return cumulative daily totals (1 + "저녁 한약도 먹음" → 2).

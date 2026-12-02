@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
+import { safeNextPath } from "@/lib/auth/redirect";
 import { strings, DEFAULT_LOCALE } from "@/lib/i18n/strings";
 
 /** Minimal Milestone 1 passcode form. Frontend restyles in Milestone 4. */
@@ -25,10 +26,9 @@ export default function LoginForm() {
         setPasscode("");
         return;
       }
+      // Open-redirect guard: same-origin paths only (AGENTS.md UI rules).
       const next = new URLSearchParams(window.location.search).get("next");
-      // Only allow same-origin relative paths to avoid open redirects.
-      const target = next && next.startsWith("/") && !next.startsWith("//") ? next : "/";
-      window.location.assign(target);
+      window.location.assign(safeNextPath(next, window.location.origin));
     } catch {
       setError(t.networkError);
     } finally {

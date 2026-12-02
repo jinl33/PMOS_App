@@ -29,13 +29,16 @@ pg.types.setTypeParser(DATE_ARRAY_OID, pg.types.getTypeParser(TEXT_ARRAY_OID, "t
 
 /**
  * Query params removed from the URL. pg-connection-string would otherwise turn
- * them into an `ssl` object that overrides our explicit `ssl` option, and it
- * prints SSL alias deprecation warnings.
+ * them into an `ssl` value that overrides our explicit `ssl` option (e.g.,
+ * `?ssl=0` silently disabling TLS), and it prints SSL alias deprecation warnings.
  */
-const STRIPPED_SSL_PARAMS = ["sslmode", "sslrootcert", "sslcert", "sslkey", "uselibpqcompat"] as const;
+const STRIPPED_SSL_PARAMS = ["ssl", "sslmode", "sslrootcert", "sslcert", "sslkey", "uselibpqcompat"] as const;
 const SSL_REQUIRED_MODES = new Set(["require", "verify-ca", "verify-full"]);
+const SSL_TRUE_VALUES = new Set(["true", "1"]);
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
 const NEON_HOST_SUFFIX = ".neon.tech";
+/** Returned by getDatabaseHost when the URL repeats `host=`; never local, never Neon. */
+export const AMBIGUOUS_DATABASE_HOST = "ambiguous-host";
 
 export interface ResolvedPgConfig {
   connectionString: string;
@@ -45,10 +48,21 @@ export interface ResolvedPgConfig {
   idleTimeoutMillis: number;
 }
 
-function hostOf(url: URL): string {
-  // pg-connection-string lets a `host` query param override the URL host.
-  const host = url.searchParams.get("host") ?? decodeURIComponent(url.hostname);
+/** Last value of a query param (pg-connection-string lets later duplicates win). */
+function lastParam(url: URL, name: string): string | null {
+  return url.searchParams.getAll(name).at(-1) ?? null;
+}
+
+/** The host pg will actually dial: the last non-empty `host` query param wins over the URL host. */
+function effectiveHostOf(url: URL): string {
+  const host = lastParam(url, "host") || decodeURIComponent(url.hostname);
   return host.replace(/^\[(.*)\]$/, "$1").toLowerCase();
+}
+
+/** Host for safety decisions: a repeated `host=` param is ambiguous, so never treated as local. */
+function hostOf(url: URL): string {
+  if (url.searchParams.getAll("host").length > 1) return AMBIGUOUS_DATABASE_HOST;
+  return effectiveHostOf(url);
 }
 
 /** Effective database host of a connection URL, or null if it is not a parseable URL. */
@@ -69,16 +83,19 @@ export function isLocalDatabaseHost(host: string | null): boolean {
  * Pool settings for a DATABASE_URL and DATABASE_SSL mode.
  * - "true" → SSL with certificate verification; "false" → no SSL.
  * - "auto" → SSL when the URL asks for sslmode=require|verify-ca|verify-full
- *   or the host is *.neon.tech; otherwise no SSL (e.g., local Docker).
+ *   (or ssl=true|1), or the host is *.neon.tech; otherwise no SSL (e.g., local
+ *   Docker). A URL can only turn SSL on in auto mode, never off.
  */
 export function resolvePgConfig(databaseUrl: string, sslMode: DatabaseSslMode): ResolvedPgConfig {
   let connectionString = databaseUrl;
   let urlSslMode: string | null = null;
+  let urlSsl: string | null = null;
   let host: string | null = null;
   try {
     const url = new URL(databaseUrl);
-    urlSslMode = url.searchParams.get("sslmode");
-    host = hostOf(url);
+    urlSslMode = lastParam(url, "sslmode");
+    urlSsl = lastParam(url, "ssl");
+    host = effectiveHostOf(url);
     let stripped = false;
     for (const param of STRIPPED_SSL_PARAMS) {
       if (url.searchParams.has(param)) {
@@ -92,7 +109,9 @@ export function resolvePgConfig(databaseUrl: string, sslMode: DatabaseSslMode): 
   }
 
   const isNeon = host !== null && host.endsWith(NEON_HOST_SUFFIX);
-  const urlRequiresSsl = urlSslMode !== null && SSL_REQUIRED_MODES.has(urlSslMode.toLowerCase());
+  const urlRequiresSsl =
+    (urlSslMode !== null && SSL_REQUIRED_MODES.has(urlSslMode.toLowerCase())) ||
+    (urlSsl !== null && SSL_TRUE_VALUES.has(urlSsl.toLowerCase()));
   const sslOn = sslMode === "true" || (sslMode === "auto" && (urlRequiresSsl || isNeon));
 
   return {

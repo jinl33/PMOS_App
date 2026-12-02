@@ -20,8 +20,14 @@ import { z } from "zod";
 /* Primitives & enums                                                  */
 /* ------------------------------------------------------------------ */
 
-/** Real calendar date "YYYY-MM-DD" (rejects 2026-02-30, 2026-13-01). */
-export const IsoDateSchema = z.iso.date();
+/**
+ * Real calendar date "YYYY-MM-DD" (rejects 2026-02-30, 2026-13-01), bounded to
+ * 1900-01-01..2999-12-31 so JS Date.UTC (years 0–99 map to 19xx) and Postgres
+ * (no year 0) never see an out-of-range value.
+ */
+export const IsoDateSchema = z.iso
+  .date()
+  .refine((s) => s >= "1900-01-01" && s <= "2999-12-31", { message: "Date out of supported range" });
 export type IsoDate = z.infer<typeof IsoDateSchema>;
 
 /** ISO-8601 timestamp string as returned by Postgres TIMESTAMPTZ serialization. */
@@ -204,7 +210,8 @@ export type Regimen = z.infer<typeof RegimenSchema>;
 
 /**
  * LLM-safe regimen view: no id, no clinicName, no notes.
- * `label` must still pass lib/ai/sanitize.ts before leaving the server.
+ * `label` and every `focusTags` entry are user free text: they must still pass
+ * lib/ai/sanitize.ts before leaving the server.
  */
 export const RegimenSummarySchema = z.object({
   type: RegimenTypeSchema,
@@ -268,8 +275,11 @@ const HalfWindowCountsSchema = z.object({
  *   Counts = days in that half where the marker holds. delta = second − first.
  * - Amenorrhea fields are evaluated as of dateTo.
  * - Regimens are RegimenSummary (no id, no clinicName).
- * Persisted verbatim in generated_briefs.computed_stats and safe to feed the LLM
- * after sanitize.ts.
+ * - Free-text strings (regimen label, focusTags, supplementDays[].name) must pass
+ *   lib/ai/sanitize.ts before any LLM call. Numbers/dates/enums need no scrubbing.
+ * - Prompt builders describe "more/less" trends with `rateDelta`, never raw `delta`
+ *   (halves can differ in length and logged days).
+ * Persisted verbatim in generated_briefs.computed_stats.
  */
 export const WindowStatsSchema = z.object({
   dateFrom: IsoDateSchema,
@@ -303,6 +313,7 @@ export const WindowStatsSchema = z.object({
   constitutionalTrends: z.object({
     firstHalf: HalfWindowCountsSchema,
     secondHalf: HalfWindowCountsSchema,
+    /** Raw count difference: secondHalf − firstHalf. */
     delta: z.object({
       coldHandsFeet: z.int(),
       lowerAbdomenCold: z.int(),
@@ -310,6 +321,19 @@ export const WindowStatsSchema = z.object({
       sleepGood: z.int(),
       bloating: z.int(),
       pelvicTwinge: z.int(),
+    }),
+    /**
+     * Per-logged-day rate difference: (second.count / second.daysLogged) −
+     * (first.count / first.daysLogged), rounded to 2 decimals (round half away
+     * from zero). null when either half has 0 logged days.
+     */
+    rateDelta: z.object({
+      coldHandsFeet: z.number().nullable(),
+      lowerAbdomenCold: z.number().nullable(),
+      digestionGood: z.number().nullable(),
+      sleepGood: z.number().nullable(),
+      bloating: z.number().nullable(),
+      pelvicTwinge: z.number().nullable(),
     }),
   }),
   /** Supplement tag → number of days logged, sorted by days desc then name asc. */
@@ -383,17 +407,20 @@ export type TodayResponse = z.infer<typeof TodayResponseSchema>;
  * - supplementsTaken replaces the whole array.
  * - Must contain at least one field.
  */
-export const DailyLogPatchSchema = z
-  .strictObject({
-    hanYakDoses: HanYakDosesSchema.nullable().optional(),
-    cycleSignal: CycleSignalSchema.optional(),
-    energyLevel: EnergyLevelSchema.nullable().optional(),
-    bodySignals: BodySignalsPatchSchema.optional(),
-    supplementsTaken: z.array(SupplementTagSchema).max(SUPPLEMENTS_MAX_PER_DAY).optional(),
-    rawNote: z.string().max(RAW_NOTE_MAX_CHARS).nullable().optional(),
-    userVerified: z.boolean().optional(),
-  })
-  .refine((v) => Object.keys(v).length > 0, { message: "At least one field is required" });
+/** Field shape of a daily-log patch, with no "non-empty" rule (used for existingLog). */
+export const DailyLogPatchFieldsSchema = z.strictObject({
+  hanYakDoses: HanYakDosesSchema.nullable().optional(),
+  cycleSignal: CycleSignalSchema.optional(),
+  energyLevel: EnergyLevelSchema.nullable().optional(),
+  bodySignals: BodySignalsPatchSchema.optional(),
+  supplementsTaken: z.array(SupplementTagSchema).max(SUPPLEMENTS_MAX_PER_DAY).optional(),
+  rawNote: z.string().max(RAW_NOTE_MAX_CHARS).nullable().optional(),
+  userVerified: z.boolean().optional(),
+});
+
+export const DailyLogPatchSchema = DailyLogPatchFieldsSchema.refine((v) => Object.keys(v).length > 0, {
+  message: "At least one field is required",
+});
 export type DailyLogPatch = z.infer<typeof DailyLogPatchSchema>;
 
 export const LogDateParamSchema = z.object({ date: IsoDateSchema });
@@ -441,6 +468,10 @@ export type QuickActionResponse = z.infer<typeof QuickActionResponseSchema>;
  * - Non-null extracted fields overwrite; null/absent extracted fields keep the stored value.
  * - supplements_taken is unioned with stored supplements (case-insensitive dedupe).
  * - rawNote is appended to any stored raw_note with "\n".
+ * - Same-day context: the prompt includes a sanitize.ts-scrubbed "today so far"
+ *   summary built from the stored row (at minimum hanYakDoses and the prior
+ *   raw_note), and the LLM returns han_yak_doses as the updated DAILY TOTAL
+ *   (stored 1 + "저녁 한약도 먹음" → 2).
  * - llm_parsed_json = validated extraction; user_verified = false.
  * - LLM error/timeout/invalid JSON: persist rawNote anyway, status 'fallback',
  *   HTTP 200, message = PARSE_NOTE_FALLBACK_MESSAGE[language].
@@ -449,7 +480,7 @@ export type QuickActionResponse = z.infer<typeof QuickActionResponseSchema>;
 export const ParseNoteRequestSchema = z.strictObject({
   logDate: IsoDateSchema,
   rawNote: z.string().trim().min(1).max(RAW_NOTE_MAX_CHARS),
-  existingLog: DailyLogPatchSchema.optional(),
+  existingLog: DailyLogPatchFieldsSchema.optional(),
   language: LanguageSchema.optional(),
 });
 export type ParseNoteRequest = z.infer<typeof ParseNoteRequestSchema>;
@@ -543,8 +574,10 @@ export type ClinicBriefRequest = z.infer<typeof ClinicBriefRequestSchema>;
 
 /**
  * Cache key: (userId, briefType, language, dateFrom, dateTo). A cached row is
- * reused unless any daily_logs row in the window has updated_at > brief
- * created_at, or forceRegenerate is true.
+ * reused only when ALL hold: forceRegenerate is not true; no daily_logs row in
+ * the window has updated_at > brief created_at; and freshly recomputed
+ * WindowStats deep-equal the stored computedStats (this catches regimen edits,
+ * since regimens have no updated_at).
  * Clinic briefs: contentMd = deterministic Markdown header (from WindowStats) + LLM narrative.
  */
 export const BriefSchema = z.object({
@@ -581,7 +614,8 @@ export type ExportResponse = z.infer<typeof ExportResponseSchema>;
 
 export const PushSubscribeRequestSchema = z.strictObject({
   subscription: z.object({
-    endpoint: z.url(),
+    /** https only (web-push POSTs here; blocks http/internal-scheme SSRF). */
+    endpoint: z.url({ protocol: /^https$/ }),
     keys: z.object({
       p256dh: z.string().min(1).max(512),
       auth: z.string().min(1).max(512),

@@ -8,6 +8,9 @@
  * - /api/*: valid cookie, or the Shortcut bearer on its allowlisted routes; else 401 JSON.
  * - Pages: valid cookie; else 307 → /login?next=<path+search>.
  * - /login with a valid cookie → 307 → /.
+ * - Fails closed when SESSION_SECRET / APP_PASSCODE / DEFAULT_USER_ID are
+ *   missing or invalid (APP_PASSCODE is part of the session key): /api/* → 500
+ *   ApiError, pages → /login, and nothing passes through.
  */
 import { NextResponse, type NextRequest } from "next/server";
 import {
@@ -18,6 +21,7 @@ import {
   verifySessionToken,
 } from "@/lib/auth/session";
 import type { ApiError } from "@/lib/domain/types";
+import { getSessionEnv } from "@/lib/server/env";
 
 const PUBLIC_API_PATHS = new Set(["/api/auth/login", "/api/health"]);
 const LOGIN_PATH = "/login";
@@ -38,6 +42,9 @@ export async function proxy(request: NextRequest) {
   if (PUBLIC_API_PATHS.has(pathname)) return NextResponse.next();
 
   try {
+    // Validate auth config before any decision, even for cookie-less requests.
+    getSessionEnv();
+
     if (pathname === LOGIN_PATH) {
       return (await hasValidSession(request))
         ? NextResponse.redirect(new URL("/", request.url))

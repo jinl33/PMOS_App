@@ -52,19 +52,34 @@ function base64UrlToBytes(text: string): Uint8Array<ArrayBuffer> | null {
 /* Keys                                                                */
 /* ------------------------------------------------------------------ */
 
-let sessionKeyCache: { secret: string; key: Promise<CryptoKey> } | null = null;
+let sessionKeyCache: { secret: string; passcode: string; key: Promise<CryptoKey> } | null = null;
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", encoder.encode(text)));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * HMAC key material = SESSION_SECRET + "\u0000" + hex(sha256(APP_PASSCODE)).
+ * Rotating either value invalidates every existing session cookie.
+ */
+async function importSessionKey(secret: string, passcode: string): Promise<CryptoKey> {
+  const material = `${secret}\u0000${await sha256Hex(passcode)}`;
+  return globalThis.crypto.subtle.importKey("raw", encoder.encode(material), { name: "HMAC", hash: "SHA-256" }, false, [
+    "sign",
+    "verify",
+  ]);
+}
 
 function sessionKey(): Promise<CryptoKey> {
-  const { SESSION_SECRET } = getSessionEnv();
-  if (!sessionKeyCache || sessionKeyCache.secret !== SESSION_SECRET) {
-    const key = globalThis.crypto.subtle.importKey(
-      "raw",
-      encoder.encode(SESSION_SECRET),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign", "verify"],
-    );
-    sessionKeyCache = { secret: SESSION_SECRET, key };
+  const { SESSION_SECRET, APP_PASSCODE } = getSessionEnv();
+  if (!sessionKeyCache || sessionKeyCache.secret !== SESSION_SECRET || sessionKeyCache.passcode !== APP_PASSCODE) {
+    const key = importSessionKey(SESSION_SECRET, APP_PASSCODE);
+    sessionKeyCache = { secret: SESSION_SECRET, passcode: APP_PASSCODE, key };
+    // Do not cache a failed import.
+    key.catch(() => {
+      if (sessionKeyCache?.key === key) sessionKeyCache = null;
+    });
   }
   return sessionKeyCache.key;
 }
@@ -124,7 +139,7 @@ export async function createSessionToken(userId: string, nowMs: number = Date.no
  * `{ userId }` for a valid token, else null. The signature check uses
  * crypto.subtle.verify (constant-time). Rejects: malformed input, bad
  * signature, wrong version, expired or future-dated, non-UUID uid, and any uid
- * other than DEFAULT_USER_ID. Throws EnvError if SESSION_SECRET is misconfigured.
+ * other than DEFAULT_USER_ID. Throws EnvError if SESSION_SECRET or APP_PASSCODE is misconfigured.
  */
 export async function verifySessionToken(
   token: string,
@@ -203,10 +218,12 @@ export async function getCurrentUserId(request: Request): Promise<string | null>
   return session?.userId ?? null;
 }
 
+const DATE_SEGMENT_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 /**
  * The ONLY routes where the Shortcut bearer token is honored:
- * PUT /api/logs/:date (any single segment except "quick"), POST /api/parse-note,
- * POST /api/logs/quick.
+ * PUT /api/logs/:date (segment shaped YYYY-MM-DD after decoding),
+ * POST /api/parse-note, POST /api/logs/quick.
  */
 export function isBearerAllowedRoute(method: string, pathname: string): boolean {
   if (method === "POST") return pathname === "/api/parse-note" || pathname === "/api/logs/quick";
@@ -219,7 +236,7 @@ export function isBearerAllowedRoute(method: string, pathname: string): boolean 
     } catch {
       return false;
     }
-    return segment !== "quick" && !segment.includes("/");
+    return DATE_SEGMENT_RE.test(segment);
   }
   return false;
 }
