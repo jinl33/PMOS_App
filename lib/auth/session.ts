@@ -1,0 +1,269 @@
+/**
+ * Single-user session + Apple Shortcuts bearer auth (SPEC §2, §6).
+ *
+ * Web Crypto only (globalThis.crypto.subtle), so this runs unchanged in route
+ * handlers, proxy.ts, and Vitest. No Next.js imports.
+ *
+ * Token format: base64url(JSON {v:1, uid, iat, exp}) + "." + base64url(HMAC-SHA256(SESSION_SECRET, payloadPart))
+ * with iat/exp in Unix seconds and a 30-day lifetime.
+ */
+import { z } from "zod";
+import type { ApiError } from "../domain/types";
+import { getSessionEnv, getShortcutEnv } from "../server/env";
+
+export const SESSION_COOKIE_NAME = "pmos_session";
+export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 2592000
+/** Tolerated clock skew for a token's iat. */
+const IAT_SKEW_SECONDS = 300;
+/** Upper bound on a cookie value we will even try to parse. */
+const MAX_TOKEN_LENGTH = 1024;
+const HMAC_SHA256_BYTES = 32;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+/* ------------------------------------------------------------------ */
+/* base64url                                                           */
+/* ------------------------------------------------------------------ */
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** Strict decode: rejects bad alphabet, bad length, and non-canonical encodings. */
+function base64UrlToBytes(text: string): Uint8Array<ArrayBuffer> | null {
+  if (text.length === 0 || text.length % 4 === 1 || !/^[A-Za-z0-9_-]+$/.test(text)) return null;
+  const base64 = text.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (text.length % 4)) % 4);
+  let binary: string;
+  try {
+    binary = atob(base64);
+  } catch {
+    return null;
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  // Unused trailing bits must be zero, so one token has exactly one encoding.
+  return bytesToBase64Url(bytes) === text ? bytes : null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Keys                                                                */
+/* ------------------------------------------------------------------ */
+
+let sessionKeyCache: { secret: string; key: Promise<CryptoKey> } | null = null;
+
+function sessionKey(): Promise<CryptoKey> {
+  const { SESSION_SECRET } = getSessionEnv();
+  if (!sessionKeyCache || sessionKeyCache.secret !== SESSION_SECRET) {
+    const key = globalThis.crypto.subtle.importKey(
+      "raw",
+      encoder.encode(SESSION_SECRET),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign", "verify"],
+    );
+    sessionKeyCache = { secret: SESSION_SECRET, key };
+  }
+  return sessionKeyCache.key;
+}
+
+let compareKey: Promise<CryptoKey> | null = null;
+
+/** Random per-process HMAC key used only to blind inputs to constantTimeEqual. */
+function constantTimeKey(): Promise<CryptoKey> {
+  compareKey ??= globalThis.crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return compareKey;
+}
+
+/* ------------------------------------------------------------------ */
+/* Constant-time compare                                               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Timing-safe string equality. Both inputs are HMAC'd with a random
+ * per-process key and the fixed-size digests are XOR-accumulated, so timing
+ * depends on neither the input lengths nor the position of the first mismatch.
+ */
+export async function constantTimeEqual(a: string, b: string): Promise<boolean> {
+  const key = await constantTimeKey();
+  const [digestA, digestB] = await Promise.all([
+    globalThis.crypto.subtle.sign("HMAC", key, encoder.encode(a)),
+    globalThis.crypto.subtle.sign("HMAC", key, encoder.encode(b)),
+  ]);
+  const x = new Uint8Array(digestA);
+  const y = new Uint8Array(digestB);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < HMAC_SHA256_BYTES; i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+  return diff === 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Session tokens                                                      */
+/* ------------------------------------------------------------------ */
+
+const PayloadSchema = z.strictObject({
+  v: z.literal(1),
+  uid: z.guid(),
+  iat: z.int().nonnegative(),
+  exp: z.int().positive(),
+});
+
+/** Signed session token for `userId`, valid for 30 days from `nowMs`. */
+export async function createSessionToken(userId: string, nowMs: number = Date.now()): Promise<string> {
+  if (!z.guid().safeParse(userId).success) throw new Error("createSessionToken: userId must be a UUID");
+  const iat = Math.floor(nowMs / 1000);
+  const payload = { v: 1, uid: userId.toLowerCase(), iat, exp: iat + SESSION_MAX_AGE_SECONDS };
+  const payloadPart = bytesToBase64Url(encoder.encode(JSON.stringify(payload)));
+  const signature = await globalThis.crypto.subtle.sign("HMAC", await sessionKey(), encoder.encode(payloadPart));
+  return `${payloadPart}.${bytesToBase64Url(new Uint8Array(signature))}`;
+}
+
+/**
+ * `{ userId }` for a valid token, else null. The signature check uses
+ * crypto.subtle.verify (constant-time). Rejects: malformed input, bad
+ * signature, wrong version, expired or future-dated, non-UUID uid, and any uid
+ * other than DEFAULT_USER_ID. Throws EnvError if SESSION_SECRET is misconfigured.
+ */
+export async function verifySessionToken(
+  token: string,
+  nowMs: number = Date.now(),
+): Promise<{ userId: string } | null> {
+  const { DEFAULT_USER_ID } = getSessionEnv();
+  const key = await sessionKey();
+  if (typeof token !== "string" || token.length === 0 || token.length > MAX_TOKEN_LENGTH) return null;
+
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payloadPart, signaturePart] = parts;
+  const signature = base64UrlToBytes(signaturePart);
+  if (!signature || signature.length !== HMAC_SHA256_BYTES) return null;
+  const payloadBytes = base64UrlToBytes(payloadPart);
+  if (!payloadBytes) return null;
+
+  const valid = await globalThis.crypto.subtle.verify("HMAC", key, signature, encoder.encode(payloadPart));
+  if (!valid) return null;
+
+  let json: unknown;
+  try {
+    json = JSON.parse(decoder.decode(payloadBytes));
+  } catch {
+    return null;
+  }
+  const parsed = PayloadSchema.safeParse(json);
+  if (!parsed.success) return null;
+  const { uid, iat, exp } = parsed.data;
+  const nowSeconds = Math.floor(nowMs / 1000);
+  if (exp <= nowSeconds || iat > nowSeconds + IAT_SKEW_SECONDS || exp <= iat) return null;
+  if (uid.toLowerCase() !== DEFAULT_USER_ID) return null;
+  return { userId: DEFAULT_USER_ID };
+}
+
+/** Attributes for the session cookie (pass to NextResponse.cookies.set). */
+export function sessionCookieOptions() {
+  return {
+    httpOnly: true,
+    sameSite: "lax" as const,
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: SESSION_MAX_AGE_SECONDS,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Request helpers                                                     */
+/* ------------------------------------------------------------------ */
+
+function readCookie(request: Request, name: string): string | null {
+  const header = request.headers.get("cookie");
+  if (!header) return null;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() !== name) continue;
+    const raw = part.slice(eq + 1).trim();
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * The signed-in user from the session cookie, or null (SPEC contract name).
+ * Cookie only; bearer tokens are handled by requireUser().
+ */
+export async function getCurrentUserId(request: Request): Promise<string | null> {
+  const token = readCookie(request, SESSION_COOKIE_NAME);
+  if (!token) return null;
+  const session = await verifySessionToken(token);
+  return session?.userId ?? null;
+}
+
+/**
+ * The ONLY routes where the Shortcut bearer token is honored:
+ * PUT /api/logs/:date (any single segment except "quick"), POST /api/parse-note,
+ * POST /api/logs/quick.
+ */
+export function isBearerAllowedRoute(method: string, pathname: string): boolean {
+  if (method === "POST") return pathname === "/api/parse-note" || pathname === "/api/logs/quick";
+  if (method === "PUT") {
+    const match = /^\/api\/logs\/([^/]+)$/.exec(pathname);
+    if (!match) return false;
+    let segment: string;
+    try {
+      segment = decodeURIComponent(match[1]);
+    } catch {
+      return false;
+    }
+    return segment !== "quick" && !segment.includes("/");
+  }
+  return false;
+}
+
+const BEARER_PREFIX = "Bearer ";
+
+/**
+ * True only when SHORTCUT_API_TOKEN is set (>= 32 chars) and the
+ * Authorization header is exactly `Bearer <token>` (constant-time compare).
+ */
+export async function verifyBearer(request: Request): Promise<boolean> {
+  const { SHORTCUT_API_TOKEN } = getShortcutEnv();
+  if (!SHORTCUT_API_TOKEN) return false;
+  const header = request.headers.get("authorization");
+  if (!header || !header.startsWith(BEARER_PREFIX)) return false;
+  return constantTimeEqual(header.slice(BEARER_PREFIX.length), SHORTCUT_API_TOKEN);
+}
+
+/** 401 ApiError JSON. Shared by proxy.ts and route handlers. */
+export function unauthorizedResponse(message = "Authentication required"): Response {
+  const body: ApiError = { error: { code: "unauthorized", message } };
+  return Response.json(body, { status: 401, headers: { "Cache-Control": "no-store" } });
+}
+
+export type RequireUserResult =
+  | { ok: true; userId: string; via: "cookie" | "bearer" }
+  | { ok: false; response: Response };
+
+/**
+ * Route-handler auth gate (defense in depth behind proxy.ts).
+ * Cookie first. The bearer token is honored only when `allowBearer` is true
+ * AND the request matches isBearerAllowedRoute(); it resolves to DEFAULT_USER_ID.
+ */
+export async function requireUser(
+  request: Request,
+  options: { allowBearer?: boolean } = {},
+): Promise<RequireUserResult> {
+  const userId = await getCurrentUserId(request);
+  if (userId) return { ok: true, userId, via: "cookie" };
+
+  if (options.allowBearer && isBearerAllowedRoute(request.method, new URL(request.url).pathname)) {
+    if (await verifyBearer(request)) {
+      return { ok: true, userId: getShortcutEnv().DEFAULT_USER_ID, via: "bearer" };
+    }
+  }
+  return { ok: false, response: unauthorizedResponse() };
+}

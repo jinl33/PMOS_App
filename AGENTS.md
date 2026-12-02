@@ -57,6 +57,9 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - Bearer `SHORTCUT_API_TOKEN` works ONLY on `PUT /api/logs/:date`, `POST /api/parse-note`, `POST /api/logs/quick`, and only when the token is set and ≥ 32 chars. Bearer resolves to DEFAULT_USER_ID.
 - Error shape: `{ "error": { "code": string, "message": string } }` with the matching HTTP status (400 validation, 401 auth, 404 missing, 500 unexpected). Never leak stack traces or SQL.
 - With `cacheComponents` on, a GET handler that reads no request data may be prerendered at build time. Every GET handler must read the request (auth does this) or call `await connection()` before touching the DB.
+- Any `try/catch` in a route handler must call `unstable_rethrow(err)` (from `next/navigation`) first, so Next's internal control-flow errors are not swallowed. `withApiErrors` in `app/api/_lib/http.ts` already does this.
+- DB → DTO mapping: DATE columns are `YYYY-MM-DD` strings; TIMESTAMPTZ columns come back as JS `Date` → serialize with `toISOString()`. `regimens.focus_tags` and `regimens.is_baseline_pill_stop` are nullable in SQL → coalesce to `[]` / `false`.
+- `db:seed` refuses non-localhost hosts unless `--allow-remote` is passed. Never pass it against production.
 
 ## LLM rules
 - Build payloads only from `lib/ai/sanitize.ts` output: no UUIDs, user_id, clinic_name, names, phones, emails, or addresses.

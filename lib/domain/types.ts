@@ -27,7 +27,13 @@ export type IsoDate = z.infer<typeof IsoDateSchema>;
 /** ISO-8601 timestamp string as returned by Postgres TIMESTAMPTZ serialization. */
 export const TimestampSchema = z.string().min(1);
 
+/** RFC 9562 UUID (gen_random_uuid() row ids). */
 export const UuidSchema = z.uuid();
+/**
+ * User ids accept any 8-4-4-4-12 hex GUID, because the V1 DEFAULT_USER_ID
+ * (00000000-0000-0000-0000-000000000001) is not an RFC 9562 variant UUID.
+ */
+export const UserIdSchema = z.guid();
 export type UserId = string;
 
 export const REGIMEN_TYPES = ["han_yak", "western_med", "supplement", "acupuncture"] as const;
