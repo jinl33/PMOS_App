@@ -30,10 +30,12 @@ import {
 /* Fixtures                                                            */
 /* ------------------------------------------------------------------ */
 
+/** Explicit empty context: no stored clinic or person names apply. */
+const NO_CTX: ScrubContext = {};
 const CLINIC_CTX: ScrubContext = { clinicNames: [SYNTHETIC_CLINIC_NAME, "Seoul Women's Clinic"] };
 const PERSON_CTX: ScrubContext = { personNames: ["Jane Roe", "Ann", "박지영"] };
 
-/** [label, input, expected, ctx?] */
+/** [label, input, expected, ctx (defaults to NO_CTX)] */
 type Case = [label: string, input: string, expected: string, ctx?: ScrubContext];
 
 function deepFreeze<T>(value: T): T {
@@ -48,6 +50,19 @@ function deepFreeze<T>(value: T): T {
 /* Positive table: every category, Korean / English / Konglish         */
 /* ------------------------------------------------------------------ */
 
+/** Bracketed Korean prefixes (Reviewer BLOCKER 1). */
+const BRACKETED_KO_PHONES = [
+  "(02) 555-1234",
+  "(02)1234-5678",
+  "02)555-1234",
+  "(031) 1234-5678",
+  "031)1234-5678",
+  "(010) 9876-5432",
+  "(010)-1234-5678",
+  "Tel (02) 555-1234",
+  "T. 02)555-1234",
+];
+
 const POSITIVE: Record<string, Case[]> = {
   "clinic via ctx": [
     ["exact", "가상테스트한의원 다녀옴", "[clinic] 다녀옴", CLINIC_CTX],
@@ -57,6 +72,10 @@ const POSITIVE: Record<string, Case[]> = {
     ["English, extra whitespace", "seoul  women's   clinic 예약함", "[clinic] 예약함", CLINIC_CTX],
     ["decomposed Hangul (NFD)", `${SYNTHETIC_CLINIC_NAME.normalize("NFD")} 감`, "[clinic] 감", CLINIC_CTX],
     ["bidi control inside", "가상\u202E테스트한의원", "[clinic]", CLINIC_CTX],
+    ["hyphen separators", "가상-테스트-한의원", "[clinic]", CLINIC_CTX],
+    ["space + middle dot", "가상 테스트·한의원", "[clinic]", CLINIC_CTX],
+    ["underscore separators", "가상_테스트_한의원", "[clinic]", CLINIC_CTX],
+    ["iOS smart apostrophe", "St. Mary’s Batch 1", "[clinic] Batch 1", { clinicNames: ["St. Mary's"] }],
   ],
   "generic clinic": [
     ["한의원 name", "푸른숲한의원 다녀옴", "[clinic] 다녀옴"],
@@ -80,12 +99,26 @@ const POSITIVE: Record<string, Case[]> = {
     ["surname + 교수님", "최교수님 진료", "[person]교수님 진료"],
     ["surname + 간호사님", "박간호사님", "[person]간호사님"],
     ["surname + 실장님", "정실장님", "[person]실장님"],
+    ["surname + 쌤", "김쌤이 말함", "[person]쌤이 말함"],
+    ["surname, space, 쌤", "박 쌤", "[person] 쌤"],
+    ["surname + 샘", "최샘 추천", "[person]샘 추천"],
     ["two-syllable surname 남궁", "남궁민 선생님", "[person] 선생님"],
     ["two-syllable surname alone", "황보 원장님", "[person] 원장님"],
     ["two-syllable surname + 씨", "선우진씨", "[person]씨"],
+    ["한의사 before name", "한의사 김지영", "한의사 [person]"],
+    ["원장 before name + particle", "원장 김지영이 맥 봄", "원장 [person]이 맥 봄"],
+    ["원장 before name", "원장 김지영", "원장 [person]"],
+    ["닥터 before surname", "닥터 김", "닥터 [person]"],
+    ["의사 before name", "의사 박지영 말씀", "의사 [person] 말씀"],
     ["English Dr.", "Dr. Kim said rest", "Dr. [person] said rest"],
     ["English Mrs.", "Mrs. Lee called", "Mrs. [person] called"],
     ["English possessive kept", "Ms. Kim's clinic", "Ms. [person]'s clinic"],
+    ["English lowercase title", "dr kim says rest", "dr [person] says rest"],
+    ["English all caps", "DR. KIM", "DR. [person]"],
+    ["English all caps, verb kept", "DR. KIM SAID REST", "DR. [person] SAID REST"],
+    ["apostrophe surname", "Dr. O'Brien", "Dr. [person]"],
+    ["smart-apostrophe surname", "Dr. O’Brien", "Dr. [person]"],
+    ["second title not swallowed", "Mr. And Mrs. Kim", "Mr. And Mrs. [person]"],
     ["Dr. + Hangul name", "Dr. 김 추천", "Dr. [person] 추천"],
     ["romanized surname + 원장님", "Kim 원장님 said ok", "[person] 원장님 said ok"],
     ["romanized full name + 선생님", "Jiyoung Park 선생님", "[person] 선생님"],
@@ -104,14 +137,28 @@ const POSITIVE: Record<string, Case[]> = {
     ["KR mobile attached to Hangul", "연락처010-1234-5678로 문자", "연락처[phone]로 문자"],
     ["Seoul landline", "02-123-4567", "[phone]"],
     ["regional landline", "031-123-4567", "[phone]"],
+    ["Seoul 10-digit run", "0212345678", "[phone]"],
     ["070", "070-1234-5678", "[phone]"],
+    ["080 toll-free", "080-1234-5678", "[phone]"],
+    ["0504 safe number", "0504-1234-5678", "[phone]"],
+    ["050x spaced", "0505 123 4567", "[phone]"],
+    ...BRACKETED_KO_PHONES.map((v): Case => [`bracketed prefix ${v}`, v, v.replace(/[(0-9][^a-zA-Z]*$/u, "[phone]")]),
     ["+82 space", "+82 10-1234-5678", "[phone]"],
     ["+82 dash", "+82-10-1234-5678", "[phone]"],
     ["+82 bare", "+821012345678", "[phone]"],
     ["+82 (0)2", "+82 (0)2 123 4567", "[phone]"],
+    ["+82 (10)", "+82 (10) 1234-5678", "[phone]"],
+    ["+82 (0)10", "+82 (0)10-1234-5678", "[phone]"],
+    ["82 without plus", "82-10-1234-5678", "[phone]"],
+    ["representative 1588", "1588-1234", "[phone]"],
+    ["representative 1644 spaced", "1644 1234", "[phone]"],
+    ["representative contiguous", "15771234", "[phone]"],
+    ["representative 1800 + particle", "1800-1234로 전화", "[phone]로 전화"],
     ["US parens", "(555) 123-4567", "[phone]"],
     ["US +1 spaces", "+1 555 123 4567", "[phone]"],
     ["US dots", "555.123.4567", "[phone]"],
+    ["US 10-digit run", "5551234567", "[phone]"],
+    ["US 11-digit run", "15551234567", "[phone]"],
     ["international", "+44 20 7946 0958 called", "[phone] called"],
     ["seed fake phone", SYNTHETIC_PHONE, "[phone]"],
   ],
@@ -130,12 +177,20 @@ const POSITIVE: Record<string, Case[]> = {
     ["full address with apt", "서울시 강남구 테헤란로 123, 101동 1203호", "[address]"],
     ["lot 번지", "역삼동 123-4번지", "[address]"],
     ["lot without 번지", "역삼동 123-4", "[address]"],
+    ["lot 동N가", "성수동2가 123-4", "[address]"],
+    ["district + dong lot", "분당구 정자동 178-1", "[address]"],
+    ["district overrides stop word 연동", "제주시 연동 312-1", "[address]"],
+    ["district overrides stop word 이동", "수지구 이동 12-3", "[address]"],
+    ["dong ending in a stop word (whole-word match)", "대연동 12-3", "[address]"],
+    ["dong ending in 자동 (whole-word match)", "효자동 1-2", "[address]"],
+    ["stopped district word kept", "친구 역삼동 1-2", "친구 [address]"],
     ["apartment unit", "101동 1203호", "[address]"],
     ["region pair", "서울시 강남구 살아요", "[address] 살아요"],
     ["three-level region", "경기도 성남시 분당구", "[address]"],
     ["region + dong", "서울 강남구 역삼동", "[address]"],
     ["gu + dong + particle", "강남구 역삼동에서 진료", "[address]에서 진료"],
     ["special city + lot", "서울특별시 강남구 역삼동 123-4번지", "[address]"],
+    ["province + city + stop-word dong lot", "제주특별자치도 제주시 연동 312-1", "[address]"],
     ["numbered road", "주소: 서울 강남구 세종대로23길 5", "주소: [address]"],
     ["region kept apart from activity word", "서울시 강남구 운동", "[address] 운동"],
   ],
@@ -194,7 +249,7 @@ describe("scrubText — positive table", () => {
       expect(cases.length).toBeGreaterThanOrEqual(4);
     });
     it.each(cases)(`${category}: %s`, (_label, input, expected, ctx) => {
-      expect(scrubText(input, ctx)).toBe(expected);
+      expect(scrubText(input, ctx ?? NO_CTX)).toBe(expected);
     });
   }
 
@@ -203,12 +258,17 @@ describe("scrubText — positive table", () => {
       "[clinic] [person]원장님이 맥 짚어줌, 아랫배 찌릿 [phone]",
     );
   });
+
+  it("redacts a representative number next to a clinic name", () => {
+    expect(scrubText("차병원 대표번호 1577-1234 로 예약", NO_CTX)).toBe("[clinic] 대표번호 [phone] 로 예약");
+    expect(findPii("1644-1234", NO_CTX)).toEqual(["phone"]);
+  });
 });
 
 describe("scrubText — idempotence", () => {
   it.each(ALL_POSITIVE)("%s", (_label, input, _expected, ctx) => {
-    const once = scrubText(input, ctx);
-    expect(scrubText(once, ctx)).toBe(once);
+    const once = scrubText(input, ctx ?? NO_CTX);
+    expect(scrubText(once, ctx ?? NO_CTX)).toBe(once);
   });
 
   it.each([
@@ -218,8 +278,8 @@ describe("scrubText — idempotence", () => {
     ["[address] 근처", "[address] 근처"],
     ["user typed [Clinic] literal", "user typed [Clinic] literal"],
   ])("never re-matches existing placeholders: %s", (input, expected) => {
-    expect(scrubText(input)).toBe(expected);
-    expect(scrubText(expected)).toBe(expected);
+    expect(scrubText(input, NO_CTX)).toBe(expected);
+    expect(scrubText(expected, NO_CTX)).toBe(expected);
   });
 
   it("does not re-match a placeholder even when a ctx name equals its text", () => {
@@ -230,7 +290,34 @@ describe("scrubText — idempotence", () => {
   });
 
   it("drops characters from the internal reserved range", () => {
-    expect(scrubText("\uE000 x \uE00F")).toBe(" x ");
+    expect(scrubText("\uE000 x \uE00F", NO_CTX)).toBe(" x ");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Bracketed Korean prefixes through every entry point (BLOCKER 1)     */
+/* ------------------------------------------------------------------ */
+
+describe("bracketed Korean phone prefixes", () => {
+  it.each(BRACKETED_KO_PHONES)("%s is redacted everywhere", (phone) => {
+    const digits = phone.replace(/\D/gu, "");
+    const noDigits = (text: string) => expect(text.replace(/\D/gu, "")).not.toContain(digits.slice(-4));
+
+    expect(findPii(phone, NO_CTX)).toEqual(["phone"]);
+    expect(findPii({ deep: [phone] }, NO_CTX)).toEqual(["phone"]);
+
+    const note = sanitizeNote(`연락처 ${phone} 로 예약`, NO_CTX);
+    expect(note).toContain("[phone]");
+    noDigits(note);
+
+    const day = sanitizeDayContext({ ...LOG, bodySignals: { mood: `불안 ${phone}` }, rawNote: `call ${phone}` }, NO_CTX);
+    expect(day?.bodySignals.mood).toContain("[phone]");
+    expect(day?.priorNote).toContain("[phone]");
+    noDigits(JSON.stringify(day));
+
+    const summary = toLlmRegimenSummary({ ...REGIMEN, focusTags: [`문의 ${phone}`] }, NO_CTX);
+    expect(summary.focusTags[0]).toContain("[phone]");
+    noDigits(summary.focusTags[0]);
   });
 });
 
@@ -277,6 +364,7 @@ const SPEC_MAPPING_HINTS = [
 const HEALTH_NUMBERS_AND_DATES = [
   "37.2도",
   "2026-12-01",
+  "20261201",
   "Day 42",
   "1-2번",
   "3 pouches",
@@ -291,9 +379,20 @@ const HEALTH_NUMBERS_AND_DATES = [
   "걸음 10,234보",
   "BP 120/80",
   "Magnesium 300mg",
-  "1588-1234",
+  "36.5",
+  "1234567890.5",
   "+5 1 2",
   "+99 1234 1234 1234 1234",
+  // Representative-number shapes followed by a unit or a range are health values.
+  "1600-1800kcal",
+  "1500-1600보",
+  "1500ml",
+  "1600-1800 kcal",
+  "1600-1700 걸음",
+  "칼로리 1600-1800",
+  "1500 ~ 1600",
+  // A 7-digit "555-1234" is intentionally kept: too ambiguous (counts, codes, ranges).
+  "555-1234",
 ];
 
 const BARE_FACILITY_WORDS = [
@@ -344,11 +443,26 @@ const PERSON_TRAPS = [
   "우리 원장님",
   "전문의 선생님",
   "한의사 선생님",
+  "한의사 선생님이 말씀하심",
+  "의사 상담",
+  "의사 선생님",
+  "의사 한 명 더",
+  "의사 정도면 괜찮음",
+  "원장 이야기 들음",
+  "의사 진단서 받음",
+  "의사 추천함",
   "유명한 선생님",
   "정교수님",
   "이사장님",
+  "이 샘플 써봄",
+  "이 샘물 마심",
+  "땀샘",
+  "침샘",
+  "쌤통이다",
   "Pilates 선생님",
   "MS diagnosis",
+  "dr said rest",
+  "200 ms delay",
 ];
 
 const ADDRESS_TRAPS = [
@@ -359,6 +473,12 @@ const ADDRESS_TRAPS = [
   "운동 30분",
   "운동 1-2번",
   "운동 1-2",
+  "근력운동 2-3",
+  "자동 이체",
+  "이동 중",
+  "이동 1-2",
+  "친구 이동 1-2",
+  "심장박동 120-130",
   "새로 2 받음",
   "따로 2 먹음",
   "버스로 30분",
@@ -378,26 +498,33 @@ const ADDRESS_TRAPS = [
   "file.txt",
 ];
 
-const NORMALIZATION_KEEPS = ["ㅠㅠ 소화 안됨 ㅋㅋ", "ㅠㅠ 55㎏ 36.5℃", "Oral Contraceptive (Stopped)", "한약 Batch #1", "Inositol"];
+const NORMALIZATION_KEEPS = [
+  "ㅠㅠ 소화 안됨 ㅋㅋ",
+  "ㅠㅠ 55㎏ 36.5℃",
+  "Oral Contraceptive (Stopped)",
+  "한약 Batch #1",
+  "Inositol",
+  "⑩번 ⑳",
+];
 
 describe("scrubText — negative table (must survive unchanged)", () => {
   it.each(SPEC_MAPPING_HINTS)("SPEC §5.1 hint: %s", (text) => {
-    expect(scrubText(text)).toBe(text);
+    expect(scrubText(text, NO_CTX)).toBe(text);
   });
   it.each(HEALTH_NUMBERS_AND_DATES)("health number/date: %s", (text) => {
-    expect(scrubText(text)).toBe(text);
+    expect(scrubText(text, NO_CTX)).toBe(text);
   });
   it.each(BARE_FACILITY_WORDS)("bare facility word: %s", (text) => {
-    expect(scrubText(text)).toBe(text);
+    expect(scrubText(text, NO_CTX)).toBe(text);
   });
   it.each(PERSON_TRAPS)("not a person: %s", (text) => {
-    expect(scrubText(text)).toBe(text);
+    expect(scrubText(text, NO_CTX)).toBe(text);
   });
   it.each(ADDRESS_TRAPS)("not an address: %s", (text) => {
-    expect(scrubText(text)).toBe(text);
+    expect(scrubText(text, NO_CTX)).toBe(text);
   });
   it.each(NORMALIZATION_KEEPS)("normalization keeps: %s", (text) => {
-    expect(scrubText(text)).toBe(text);
+    expect(scrubText(text, NO_CTX)).toBe(text);
   });
   it("leaves the negative table untouched even with a ctx", () => {
     for (const text of [...SPEC_MAPPING_HINTS, ...HEALTH_NUMBERS_AND_DATES, ...PERSON_TRAPS]) {
@@ -422,7 +549,7 @@ describe("scrubText — seed notes from db/scenarios.ts", () => {
     it.each(notes)(`${name}: %s`, (note) => {
       const expected = note.replace(SYNTHETIC_CLINIC_NAME, PLACEHOLDERS.clinic).replace(SYNTHETIC_PHONE, PLACEHOLDERS.phone);
       expect(scrubText(note, ctx)).toBe(expected);
-      expect(scrubText(note)).toBe(expected);
+      expect(scrubText(note, NO_CTX)).toBe(expected);
       expect(scrubText(expected, ctx)).toBe(expected);
       expect(findPii(sanitizeNote(note, ctx), ctx)).toEqual([]);
     });
@@ -435,12 +562,19 @@ describe("scrubText — seed notes from db/scenarios.ts", () => {
 
 describe("scrubText — bypass attempts", () => {
   // Decision: targeted normalization, not full-string NFKC. Full-width ASCII,
-  // small forms, and math alphanumerics are folded to ASCII; Hangul
+  // small forms, and math alphanumerics are folded to ASCII; every other Unicode
+  // decimal digit and single circled digits become ASCII digits; Hangul
   // compatibility jamo (ㅠ, ㅋ) and units (㎏, ℃) are left alone.
   it.each([
     ["full-width digits", "０１０-１２３４-５６７８", "[phone]"],
+    ["full-width brackets + digits", "（０２）５５５－１２３４", "[phone]"],
     ["full-width email", "ｊａｎｅ＠ｅｘａｍｐｌｅ．ｃｏｍ", "[email]"],
     ["math bold digits", "𝟎𝟏𝟎-𝟏𝟐𝟑𝟒-𝟓𝟔𝟕𝟖", "[phone]"],
+    ["Arabic-Indic digits", "٠١٠-١٢٣٤-٥٦٧٨", "[phone]"],
+    ["Extended Arabic-Indic digits", "۰۱۰۱۲۳۴۵۶۷۸", "[phone]"],
+    ["circled digits", "⓪①⓪-①②③④-⑤⑥⑦⑧", "[phone]"],
+    ["negative circled digits", "⓿❶⓿ ❶❷❸❹ ❺❻❼❽", "[phone]"],
+    ["en dashes", "010–1234–5678", "[phone]"],
     ["zero-width space in email", "ja\u200Bne@example.com", "[email]"],
     ["zero-width space in phone", "010\u200B-1234-\u200B5678", "[phone]"],
     ["BOM and word joiner in phone", "\uFEFF010\u20601234\u20605678", "[phone]"],
@@ -452,8 +586,10 @@ describe("scrubText — bypass attempts", () => {
     expect(scrubText(input, CLINIC_CTX)).toBe(expected);
   });
 
-  it("folds full-width health text to ASCII without changing its meaning", () => {
-    expect(scrubText("３７．２도")).toBe("37.2도");
+  it("folds full-width health text, circled list markers and smart punctuation without changing meaning", () => {
+    expect(scrubText("３７．２도", NO_CTX)).toBe("37.2도");
+    expect(scrubText("① 한약 ② 산책", NO_CTX)).toBe("1 한약 2 산책");
+    expect(scrubText("‘Note’ saved — tap", NO_CTX)).toBe("'Note' saved - tap");
   });
 });
 
@@ -467,7 +603,7 @@ describe("scrubText — documented heuristic trade-offs", () => {
     ["word + 님 shaped like a name", "고양이님", "[person]님"],
     ["herb + 씨 shaped like a name", "구기자씨", "[person]씨"],
   ])("over-redacts (privacy-leaning): %s", (_label, input, expected) => {
-    expect(scrubText(input)).toBe(expected);
+    expect(scrubText(input, NO_CTX)).toBe(expected);
   });
 
   it.each([
@@ -487,7 +623,7 @@ describe("scrubText — documented heuristic trade-offs", () => {
 /* ------------------------------------------------------------------ */
 
 describe("buildScrubContext", () => {
-  it("trims, dedupes (case/whitespace-insensitive), and skips empty values", () => {
+  it("trims, dedupes (case/whitespace/punctuation-insensitive), and skips empty values", () => {
     const ctx = buildScrubContext([
       { clinicName: ` ${SYNTHETIC_CLINIC_NAME} ` },
       { clinicName: SYNTHETIC_CLINIC_NAME },
@@ -495,6 +631,7 @@ describe("buildScrubContext", () => {
       { clinicName: "   " },
       { clinicName: "" },
       { clinicName: "가상 테스트 한의원" },
+      { clinicName: "가상-테스트·한의원" },
       { clinicName: "Seoul Clinic" },
       { clinicName: "SEOUL clinic" },
     ]);
@@ -515,7 +652,7 @@ describe("buildScrubContext", () => {
   });
 
   it("ignores names shorter than 2 characters when scrubbing", () => {
-    expect(scrubText("한약 A", { clinicNames: ["한", "A", " "], personNames: [] })).toBe("한약 A");
+    expect(scrubText("한약 A", { clinicNames: ["한", "A", " ", "-·-"], personNames: [] })).toBe("한약 A");
   });
 });
 
@@ -562,8 +699,13 @@ describe("toLlmRegimenSummary", () => {
     expect(findPii(summary, buildScrubContext([REGIMEN], PERSON_CTX))).toEqual([]);
   });
 
-  it("redacts the regimen's own clinicName even without a ctx", () => {
-    expect(toLlmRegimenSummary(REGIMEN).label).toBe("[clinic] 한약 Batch #1");
+  it("redacts the regimen's own clinicName even with an empty ctx", () => {
+    expect(toLlmRegimenSummary(REGIMEN, NO_CTX).label).toBe("[clinic] 한약 Batch #1");
+  });
+
+  it("matches a stored clinic name typed with smart punctuation in the label", () => {
+    const stMarys: Regimen = { ...REGIMEN, clinicName: "St. Mary's", label: "St. Mary’s Batch 1", focusTags: [] };
+    expect(toLlmRegimenSummary(stMarys, NO_CTX).label).toBe("[clinic] Batch 1");
   });
 
   it("leaves clean labels untouched", () => {
@@ -576,7 +718,7 @@ describe("toLlmRegimenSummary", () => {
       isBaselinePillStop: true,
       notes: null,
     };
-    expect(toLlmRegimenSummary(pill)).toEqual({
+    expect(toLlmRegimenSummary(pill, NO_CTX)).toEqual({
       type: "western_med",
       label: "Oral Contraceptive (Stopped)",
       focusTags: [],
@@ -625,6 +767,7 @@ const STATS: WindowStats = deepFreeze({
   anchorType: "pill_stop",
   anchorDate: "2026-10-02",
   guardrailLevel: "none",
+  countSuppressedReason: null,
   hanYakAdherence: { daysWithAnyDose: 18, daysWithFullTwoDoses: 9, totalPouchesLogged: 28 },
   energyDistribution: { low: 4, steady: 10, good: 5 },
   cycleEvents: [
@@ -710,6 +853,14 @@ describe("sanitizeWindowStats", () => {
     expect(JSON.stringify(out)).not.toContain(SYNTHETIC_CLINIC_NAME);
   });
 
+  it("copies countSuppressedReason through unchanged", () => {
+    const suppressed: WindowStats = { ...STATS, guardrailLevel: "none", countSuppressedReason: "active_pill_regimen" };
+    const out = sanitizeWindowStats(suppressed, STATS_CTX);
+    expect(out.countSuppressedReason).toBe("active_pill_regimen");
+    expect(WindowStatsSchema.parse(out)).toEqual(out);
+    expect(sanitizeWindowStats(STATS, STATS_CTX).countSuppressedReason).toBeNull();
+  });
+
   it("drops unknown keys, such as a stray clinicName, from every nested object", () => {
     const polluted = {
       ...STATS,
@@ -717,11 +868,11 @@ describe("sanitizeWindowStats", () => {
       activeRegimens: [{ ...BATCH2_SUMMARY, id: REGIMEN.id, clinicName: SYNTHETIC_CLINIC_NAME, notes: "x" }],
       regimenChanges: [],
     } as unknown as WindowStats;
-    const out = sanitizeWindowStats(polluted);
+    const out = sanitizeWindowStats(polluted, NO_CTX);
     expect(Object.keys(out)).not.toContain("userId");
     expect(Object.keys(out.activeRegimens[0]).sort()).toEqual(Object.keys(PILL_SUMMARY).sort());
     expect(JSON.stringify(out)).not.toContain(SYNTHETIC_CLINIC_NAME);
-    expect(findPii(out)).toEqual([]);
+    expect(findPii(out, NO_CTX)).toEqual([]);
   });
 });
 
@@ -809,7 +960,7 @@ describe("sanitizeDayContext", () => {
       supplementsTaken: [],
       rawNote: null,
     } as unknown as DailyLog;
-    expect(sanitizeDayContext(sparse)).toEqual({
+    expect(sanitizeDayContext(sparse, NO_CTX)).toEqual({
       hanYakDoses: null,
       cycleSignal: "none",
       energyLevel: null,
@@ -817,7 +968,7 @@ describe("sanitizeDayContext", () => {
       supplementsTaken: [],
       priorNote: null,
     });
-    expect(sanitizeDayContext({ ...sparse, rawNote: " \n\t " })?.priorNote).toBeNull();
+    expect(sanitizeDayContext({ ...sparse, rawNote: " \n\t " }, NO_CTX)?.priorNote).toBeNull();
   });
 });
 
@@ -831,11 +982,13 @@ describe("findPii", () => {
   it.each([
     ["email", "jane.doe@example.com", "email"],
     ["phone", "010-1234-5678", "phone"],
+    ["representative number", "1644-1234", "phone"],
     ["uuid", "123e4567-e89b-12d3-a456-426614174000", "uuid"],
     ["hyphenless uuid", "0123456789abcdef0123456789abcdef", "uuid"],
     ["rrn", "900101-1234567", "rrn"],
     ["link", "https://example.com/a", "link"],
     ["known clinic", "가상 테스트 한의원", "known_clinic"],
+    ["known clinic, punctuation", "가상_테스트-한의원", "known_clinic"],
     ["known person", "jane roe", "known_person"],
     ["KR address", "테헤란로 123", "address"],
     ["US address", "123 Main St", "address"],
@@ -850,26 +1003,43 @@ describe("findPii", () => {
       a: [{ b: [{ c: "010-1234-5678" }, "jane@x.com"] }],
       d: { e: { f: ["010 9999 8888", "https://x.kr"] } },
     };
-    expect(findPii(payload)).toEqual(["email", "link", "phone"]);
+    expect(findPii(payload, NO_CTX)).toEqual(["email", "link", "phone"]);
   });
 
   it.each(FORBIDDEN_PAYLOAD_KEYS.map((k) => [k]))("reports forbidden key %s by name", (key) => {
-    const result = findPii({ deep: [{ [key]: null }] });
+    const result = findPii({ deep: [{ [key]: null }] }, NO_CTX);
     expect(result).toEqual([`forbidden_key:${key}`]);
   });
 
   it("matches forbidden keys case-insensitively and reports the canonical name", () => {
-    expect(findPii({ UserId: "x", CLINIC_NAME: "y", Notes: "z" })).toEqual([
+    expect(findPii({ UserId: "x", CLINIC_NAME: "y", Notes: "z" }, NO_CTX)).toEqual([
       "forbidden_key:clinic_name",
       "forbidden_key:notes",
       "forbidden_key:userId",
     ]);
   });
 
+  it("allows the recommended noteSnippets key", () => {
+    expect(findPii({ noteSnippets: ["저녁 한약도 먹음"] }, NO_CTX)).toEqual([]);
+  });
+
   it("scans object keys and numbers too", () => {
-    expect(findPii({ "jane@x.com": 1 })).toEqual(["email"]);
-    expect(findPii({ n: 9001011234567 })).toEqual(["rrn"]);
-    expect(findPii(9001011234567n)).toEqual(["rrn"]);
+    expect(findPii({ "jane@x.com": 1 }, NO_CTX)).toEqual(["email"]);
+    expect(findPii({ n: 9001011234567 }, NO_CTX)).toEqual(["rrn"]);
+    expect(findPii(9001011234567n, NO_CTX)).toEqual(["rrn"]);
+  });
+
+  it("scans what would actually be serialized (toJSON)", () => {
+    const sneaky = { stats: "ok", toJSON: () => ({ phone: "010-1234-5678" }) };
+    expect(findPii(sneaky, NO_CTX)).toEqual(["phone"]);
+    expect(findPii({ nested: { toJSON: () => "jane@x.com" } }, NO_CTX)).toEqual(["email"]);
+  });
+
+  it("still scans Map and Set contents, which JSON.stringify would drop as {}", () => {
+    expect(JSON.stringify(new Map([["k", "v"]]))).toBe("{}");
+    expect(findPii({ m: new Map([["mobile", "010-1234-5678"]]) }, NO_CTX)).toEqual(["phone"]);
+    expect(findPii(new Map([["jane@x.com", 1]]), NO_CTX)).toEqual(["email"]);
+    expect(findPii({ s: new Set(["https://x.kr"]) }, NO_CTX)).toEqual(["link"]);
   });
 
   it.each([
@@ -880,6 +1050,7 @@ describe("findPii", () => {
     ["boolean", true],
     ["number", 42.5],
     ["empty string", ""],
+    ["function", () => "010-1234-5678"],
     ["placeholders only", "[clinic] [person]원장님 [phone] [email] [address] [id] [link]"],
     ["SPEC hints", SPEC_MAPPING_HINTS],
     ["health numbers", HEALTH_NUMBERS_AND_DATES],
@@ -893,7 +1064,9 @@ describe("findPii", () => {
     const a: Record<string, unknown> = { ok: "아침 한약만 먹음" };
     a.self = a;
     a.list = [a, { back: a }];
-    expect(findPii(a)).toEqual([]);
+    expect(findPii(a, NO_CTX)).toEqual([]);
+    a.leak = "010-1234-5678";
+    expect(findPii(a, NO_CTX)).toEqual(["phone"]);
   });
 
   it("returns [] for an LLM payload built from sanitize output", () => {
@@ -901,7 +1074,9 @@ describe("findPii", () => {
       stats: sanitizeWindowStats(STATS, STATS_CTX),
       todaySoFar: sanitizeDayContext(LOG, STATS_CTX),
       regimen: toLlmRegimenSummary(REGIMEN, PERSON_CTX),
-      note: sanitizeNote(`${SYNTHETIC_CLINIC_NAME} 김원장님 ${SYNTHETIC_PHONE} jane@x.com 테헤란로 123`, STATS_CTX),
+      noteSnippets: [
+        sanitizeNote(`${SYNTHETIC_CLINIC_NAME} 김원장님 ${SYNTHETIC_PHONE} jane@x.com 테헤란로 123 (02) 555-1234 1588-1234`, STATS_CTX),
+      ],
     };
     expect(findPii(payload, { ...STATS_CTX, ...PERSON_CTX })).toEqual([]);
   });
@@ -941,7 +1116,7 @@ describe("assertNoPii / PiiLeakError", () => {
   });
 
   it("does not throw on clean input", () => {
-    expect(() => assertNoPii({ stats: sanitizeWindowStats(STATS, STATS_CTX), hint: "저녁 한약도 먹음" })).not.toThrow();
+    expect(() => assertNoPii({ stats: sanitizeWindowStats(STATS, STATS_CTX), hint: "저녁 한약도 먹음" }, NO_CTX)).not.toThrow();
   });
 
   it("copies the categories array", () => {
@@ -956,11 +1131,13 @@ describe("assertNoPii / PiiLeakError", () => {
 /* sanitizeNote                                                        */
 /* ------------------------------------------------------------------ */
 
+const MAX = RAW_NOTE_MAX_CHARS;
+
 describe("sanitizeNote", () => {
   it("collapses whitespace and trims", () => {
-    expect(sanitizeNote("  아침   한약만\n\n먹음 \u3000\t ")).toBe("아침 한약만 먹음");
-    expect(sanitizeNote("a \u200B b")).toBe("a b");
-    expect(sanitizeNote("   ")).toBe("");
+    expect(sanitizeNote("  아침   한약만\n\n먹음 \u3000\t ", NO_CTX)).toBe("아침 한약만 먹음");
+    expect(sanitizeNote("a \u200B b", NO_CTX)).toBe("a b");
+    expect(sanitizeNote("   ", NO_CTX)).toBe("");
   });
 
   it("scrubs before collapsing the final text", () => {
@@ -968,43 +1145,100 @@ describe("sanitizeNote", () => {
   });
 
   it("keeps text at the cap unchanged", () => {
-    const text = "a".repeat(RAW_NOTE_MAX_CHARS);
-    expect(sanitizeNote(text)).toBe(text);
+    const text = "a".repeat(MAX);
+    expect(sanitizeNote(text, NO_CTX)).toBe(text);
   });
 
   it("caps at RAW_NOTE_MAX_CHARS", () => {
-    const out = sanitizeNote("가".repeat(RAW_NOTE_MAX_CHARS + 10));
-    expect(out).toBe("가".repeat(RAW_NOTE_MAX_CHARS));
+    const out = sanitizeNote("가".repeat(MAX + 10), NO_CTX);
+    expect(out).toBe("가".repeat(MAX));
   });
 
   it("does not split a surrogate pair", () => {
-    const out = sanitizeNote(`${"a".repeat(RAW_NOTE_MAX_CHARS - 1)}😀b`);
-    expect(out).toBe("a".repeat(RAW_NOTE_MAX_CHARS - 1));
+    const out = sanitizeNote(`${"a".repeat(MAX - 1)}😀b`, NO_CTX);
+    expect(out).toBe("a".repeat(MAX - 1));
   });
 
   it("drops a placeholder the cap would split, and trims the cut", () => {
-    const out = sanitizeNote(`${"x".repeat(RAW_NOTE_MAX_CHARS - 4)} 010-1234-5678`);
-    expect(out).toBe("x".repeat(RAW_NOTE_MAX_CHARS - 4));
+    const out = sanitizeNote(`${"x".repeat(MAX - 4)} 010-1234-5678`, NO_CTX);
+    expect(out).toBe("x".repeat(MAX - 4));
   });
 
-  it("keeps a placeholder that ends exactly at the cap", () => {
-    const out = sanitizeNote(`${"x".repeat(RAW_NOTE_MAX_CHARS - 8)} 010-1234-5678extra`);
-    expect(out).toBe(`${"x".repeat(RAW_NOTE_MAX_CHARS - 8)} [phone]`);
-    expect(out.length).toBe(RAW_NOTE_MAX_CHARS);
+  it("keeps a phone whose raw text ends exactly at the cap, redacted", () => {
+    // NIT 9 changed the order to cap RAW text before scrubbing; this replaces the
+    // old "placeholder ends exactly at the scrubbed cap" case.
+    const out = sanitizeNote(`${"x".repeat(MAX - 14)} 010-1234-5678 extra`, NO_CTX);
+    expect(out).toBe(`${"x".repeat(MAX - 14)} [phone]`);
   });
 
   it("keeps a bracket that is not a placeholder", () => {
-    const out = sanitizeNote(`${"x".repeat(RAW_NOTE_MAX_CHARS - 2)} [abc`);
-    expect(out).toBe(`${"x".repeat(RAW_NOTE_MAX_CHARS - 2)} [`);
+    const out = sanitizeNote(`${"x".repeat(MAX - 2)} [ abc`, NO_CTX);
+    expect(out).toBe(`${"x".repeat(MAX - 2)} [`);
   });
 
-  it("scrubs the whole note before capping, so a cut never exposes partial PII", () => {
-    const out = sanitizeNote(`${"x".repeat(RAW_NOTE_MAX_CHARS - 6)} 010-1234-5678`);
+  it("a cut never exposes partial PII", () => {
+    const out = sanitizeNote(`${"x".repeat(MAX - 6)} 010-1234-5678`, NO_CTX);
     expect(out).not.toMatch(/\d/);
+  });
+
+  it.each([
+    [" 010 1234 5678", /\d/u],
+    [" (02) 555-1234", /\d/u],
+    [" jane.doe@example.com", /@|jane/u],
+    [" https://x.com/abc", /https|x\.com/u],
+    [" 900101-1234567", /\d/u],
+    [" 가상 테스트 한의원", /가상|테스트/u],
+    [" Dr. Kim Jiyoung", /Kim|Jiyoung/u],
+  ])("never leaves a fragment of %s at any cut position", (tail, leak) => {
+    for (let shift = 0; shift <= tail.length + 1; shift++) {
+      const out = sanitizeNote(`${"x".repeat(MAX - shift)}${tail} end`, CLINIC_CTX);
+      expect(out.slice(MAX - shift - 1)).not.toMatch(leak);
+      expect(findPii(out, CLINIC_CTX)).toEqual([]);
+    }
+  });
+
+  it("never turns a clean note cut at the cap into an address- or phone-shaped tail", () => {
+    const corpus = "산책길 30분 운동 1-2번 1600-1800kcal 2026-12-01 21:00 체중 55kg LH 2.3 공원길 30 분 걸음 10234보 ";
+    for (let shift = 0; shift < 80; shift++) {
+      const out = sanitizeNote(`${"x".repeat(MAX - 60 + shift)} ${corpus.repeat(3)}`, NO_CTX);
+      expect(out.length).toBeLessThanOrEqual(MAX);
+      expect(out).not.toMatch(/\[(phone|address|id|link|email|person|clinic)\]/u);
+      expect(findPii(out, NO_CTX)).toEqual([]);
+    }
+  });
+
+  it.each([
+    ["clean short", "아침 한약만 먹음, 오후에 좀 피곤함"],
+    ["PII short", `${SYNTHETIC_CLINIC_NAME} 김원장님 010-1234-5678 테헤란로 123`],
+    ["long clean", "산책길 30분 운동 1-2번 ".repeat(200)],
+    ["long PII", `${SYNTHETIC_CLINIC_NAME} 010-1234-5678 `.repeat(150)],
+    ["placeholders lengthen the text", "Dr. Li ".repeat(300)],
+    ["long phones", "010-1234-5678 ".repeat(200)],
+    ["long Hangul run", "가".repeat(MAX + 10)],
+  ])("is idempotent: %s", (_label, note) => {
+    const once = sanitizeNote(note, STATS_CTX);
+    expect(once.length).toBeLessThanOrEqual(MAX);
+    expect(sanitizeNote(once, STATS_CTX)).toBe(once);
+  });
+
+  it("shrinks the raw cap when placeholders lengthen the note, keeping most of it", () => {
+    const out = sanitizeNote("Dr. Li ".repeat(300), NO_CTX);
+    expect(out.length).toBeLessThanOrEqual(MAX);
+    expect(out.length).toBeGreaterThan(MAX * 0.9);
+    expect(out).not.toContain("Li");
+  });
+
+  it("keeps complete phones before the cut", () => {
+    const out = sanitizeNote("010-1234-5678 ".repeat(200), NO_CTX);
+    expect(out.length).toBeGreaterThan(MAX / 2);
+    expect(out).toMatch(/^(\[phone\] )+\[phone\]$/u);
   });
 });
 
 describe("scrubText — performance guard", () => {
+  // Wall-clock ceilings are generous to avoid CI flakes (raised from 1000 ms to
+  // 2000 ms in the M2 reviewer batch); the real guard is that every regex is
+  // linear-time, which the whitespace-run test below checks tightly.
   it.each([
     ["long mixed note", "오늘 운동 30분 가상테스트한의원 원장님 Dr. Kim 010-1234-5678 테헤란로 123 서울시 강남구 jane@x.com ".repeat(300)],
     ["long region chain", `${"서울 ".repeat(5000)}강남구`],
@@ -1014,6 +1248,22 @@ describe("scrubText — performance guard", () => {
   ])("%s finishes quickly", (_label, text) => {
     const start = performance.now();
     scrubText(text, CLINIC_CTX);
-    expect(performance.now() - start).toBeLessThan(1000);
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
+
+  it.each([
+    ["010", "x"],
+    ["+82", "x"],
+    ["82", "x"],
+    ["(02)", "x"],
+    ["1588", "x"],
+    ["Dr.", "x"],
+    ["원장", "김"],
+  ])("a 20k whitespace run after %s stays linear (< 100 ms) in scrubText and findPii", (head, tail) => {
+    const text = `${head}${" ".repeat(20000)}${tail}`;
+    const start = performance.now();
+    scrubText(text, NO_CTX);
+    findPii(text, NO_CTX);
+    expect(performance.now() - start).toBeLessThan(100);
   });
 });

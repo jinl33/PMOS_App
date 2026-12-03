@@ -244,14 +244,27 @@ export type RegimenSummary = z.infer<typeof RegimenSummarySchema>;
  *   or log date (<= today).
  * - No data at all: anchorType/anchorDate/daysWithoutNaturalBleed = null,
  *   guardrailLevel = 'none'.
+ * - Active pill regimen (checked FIRST, overrides everything above): if any
+ *   regimen with isBaselinePillStop === true has startedAt <= today and
+ *   (endedAt === null || endedAt > today), the count is suppressed:
+ *   anchorType/anchorDate/daysWithoutNaturalBleed = null, guardrailLevel =
+ *   'none', countSuppressedReason = 'active_pill_regimen'. (endedAt === today
+ *   is NOT active: the pill stopped today → pill_stop anchor, Day 0.)
+ * - countSuppressedReason is null in every other case.
  * - daysWithoutNaturalBleed = today − anchorDate (anchor day = Day 0).
  */
+/** Why the amenorrhea count is intentionally absent (SPEC §4.1, §11). */
+export const COUNT_SUPPRESSED_REASONS = ["active_pill_regimen"] as const;
+export const CountSuppressedReasonSchema = z.enum(COUNT_SUPPRESSED_REASONS);
+export type CountSuppressedReason = z.infer<typeof CountSuppressedReasonSchema>;
+
 export const AmenorrheaStateSchema = z.object({
   today: IsoDateSchema,
   anchorType: AnchorTypeSchema.nullable(),
   anchorDate: IsoDateSchema.nullable(),
   daysWithoutNaturalBleed: z.int().min(0).nullable(),
   guardrailLevel: GuardrailLevelSchema,
+  countSuppressedReason: CountSuppressedReasonSchema.nullable(),
 });
 export type AmenorrheaState = z.infer<typeof AmenorrheaStateSchema>;
 
@@ -302,6 +315,8 @@ export const WindowStatsSchema = z.object({
   anchorType: AnchorTypeSchema.nullable(),
   anchorDate: IsoDateSchema.nullable(),
   guardrailLevel: GuardrailLevelSchema,
+  /** Same as AmenorrheaState.countSuppressedReason, evaluated as of dateTo. */
+  countSuppressedReason: CountSuppressedReasonSchema.nullable(),
   hanYakAdherence: z.object({
     /** days with han_yak_doses >= 1 */
     daysWithAnyDose: z.int().min(0),

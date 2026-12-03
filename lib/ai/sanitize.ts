@@ -3,11 +3,23 @@
  *
  * Pure and deterministic: no env, clock, network, or randomness.
  *
+ * Every public function takes a REQUIRED ScrubContext, so callers cannot forget
+ * the user's stored clinic names: build it with buildScrubContext(regimens), or
+ * pass `{}` when no names apply.
+ *
+ * M3 prompt payloads must never use a key from FORBIDDEN_PAYLOAD_KEYS. In
+ * particular `notes` is forbidden (regimens.notes is never sent): name raw-note
+ * excerpts e.g. `noteSnippets`. findPii/assertNoPii reject forbidden keys.
+ *
  * Pipeline (scrubText):
- *  0. Normalize: strip Unicode format chars (\p{Cf}: zero-width space/joiner,
- *     BOM, bidi controls, soft hyphen), NFC (recomposes decomposed Hangul), map
- *     full-width ASCII / small-form variants / math alphanumerics to ASCII
- *     (targeted NFKC), and turn every space separator (\p{Zs}) into " ".
+ *  0. Normalize:
+ *     - strip Unicode format chars (\p{Cf}: zero-width space/joiner, BOM, bidi
+ *       controls, soft hyphen); NFC (recomposes decomposed Hangul);
+ *     - full-width ASCII, small-form variants and math alphanumerics → ASCII
+ *       (targeted NFKC); every other Unicode decimal digit (Arabic-Indic,
+ *       Extended Arabic-Indic, …) and single circled digits (⓪ ①–⑨ ⓿ ⓵–⓽ ❶–❾
+ *       ➀–➈ ➊–➒) → ASCII digits; ⑩–⑳ are left alone (ambiguous);
+ *     - apostrophes ’ ‘ ʼ ′ → ', dashes ‐ ‑ ‒ – — ― − → -, space separators → " ".
  *     Full-string NFKC is NOT used: it rewrites Hangul compatibility jamo
  *     ("ㅠ", "ㅋ") and units ("㎏", "℃") that are ordinary health-note text.
  *  1. URLs → [link]   2. emails → [email]   3. ctx clinic/person names
@@ -22,6 +34,9 @@
  * the whole pipeline repeats until a fixed point, so
  * scrubText(scrubText(x)) === scrubText(x). Input characters in the reserved
  * range U+E000–U+E00F are dropped during normalization.
+ *
+ * Linear time: separators between digit groups use the non-overlapping form
+ * (?:\s*[-.]\s*|\s+)? so long whitespace runs never cause quadratic backtracking.
  *
  * Heuristic trade-offs (facility and person rules) are documented next to
  * their word lists. findPii reports high-precision categories only; it never
@@ -69,7 +84,10 @@ export type PiiCategory =
   | "known_person"
   | "address";
 
-/** Keys that must never appear anywhere in an LLM payload. */
+/**
+ * Keys that must never appear anywhere in an LLM payload. M3 prompt builders
+ * must not use `notes` for note excerpts; use e.g. `noteSnippets`.
+ */
 export const FORBIDDEN_PAYLOAD_KEYS = [
   "id",
   "userId",
@@ -115,7 +133,38 @@ const FORMAT_CHARS = /\p{Cf}/gu;
 const RESERVED_CHARS = /[\uE000-\uE00F]/gu;
 /** Full-width ASCII, small-form variants, mathematical alphanumerics. */
 const COMPAT_FORMS = /[\uFE50-\uFE6B\uFF01-\uFF5E]|[\u{1D400}-\u{1D7FF}]/gu;
+const NON_ASCII_DIGIT = /(?![0-9])\p{Nd}/gu;
+const DECIMAL_DIGIT = /^\p{Nd}$/u;
+/** [first code point, its digit value, count] for single circled/dingbat digits. */
+const CIRCLED_DIGIT_RUNS: ReadonlyArray<readonly [number, number, number]> = [
+  [0x24ea, 0, 1], // ⓪
+  [0x24ff, 0, 1], // ⓿
+  [0x2460, 1, 9], // ①–⑨
+  [0x24f5, 1, 9], // ⓵–⓽
+  [0x2776, 1, 9], // ❶–❾
+  [0x2780, 1, 9], // ➀–➈
+  [0x278a, 1, 9], // ➊–➒
+];
+const CIRCLED_DIGITS = new Map<string, string>(
+  CIRCLED_DIGIT_RUNS.flatMap(([first, value, count]) =>
+    Array.from({ length: count }, (_, i): [string, string] => [String.fromCodePoint(first + i), String(value + i)]),
+  ),
+);
+const CIRCLED_DIGIT_RE = new RegExp(`[${[...CIRCLED_DIGITS.keys()].join("")}]`, "gu");
+const APOSTROPHES = /[\u2018\u2019\u02BC\u2032]/gu;
+const DASH_VARIANTS = /[\u2010-\u2015\u2212]/gu;
 const SPACE_SEPARATORS = /\p{Zs}/gu;
+
+/**
+ * Unicode encodes every decimal digit (\p{Nd}) in a contiguous run of ten
+ * (0–9), so a digit's value is its offset from the start of its run.
+ */
+function toAsciiDigit(digit: string): string {
+  const cp = digit.codePointAt(0) as number;
+  let start = cp;
+  while (DECIMAL_DIGIT.test(String.fromCodePoint(start - 1))) start -= 1;
+  return String((cp - start) % 10);
+}
 
 function normalizeText(text: string): string {
   return text
@@ -123,6 +172,10 @@ function normalizeText(text: string): string {
     .replace(RESERVED_CHARS, "")
     .normalize("NFC")
     .replace(COMPAT_FORMS, (c) => c.normalize("NFKC"))
+    .replace(NON_ASCII_DIGIT, toAsciiDigit)
+    .replace(CIRCLED_DIGIT_RE, (c) => CIRCLED_DIGITS.get(c) as string)
+    .replace(APOSTROPHES, "'")
+    .replace(DASH_VARIANTS, "-")
     .replace(SPACE_SEPARATORS, " ");
 }
 
@@ -132,7 +185,6 @@ function normalizeText(text: string): string {
 
 type PlaceholderKind = keyof typeof PLACEHOLDERS;
 const PLACEHOLDER_KINDS = Object.keys(PLACEHOLDERS) as PlaceholderKind[];
-const PLACEHOLDER_VALUES: readonly string[] = Object.values(PLACEHOLDERS);
 
 /** One-character stand-ins for placeholders while rules run (never matched by any rule). */
 const TOKEN: Record<PlaceholderKind, string> = {
@@ -164,22 +216,28 @@ interface CompiledContext {
 }
 
 /**
- * Names shorter than this (after removing whitespace) are ignored: a one-letter
+ * Names shorter than this (after removing separators) are ignored: a one-letter
  * "name" would erase ordinary text (e.g., "한" inside every "한약").
  */
 const MIN_KNOWN_NAME_CHARS = 2;
 const ASCII_ALNUM = /^[A-Za-z0-9]$/;
+/**
+ * Optional separators inside a known name: whitespace and the punctuation
+ * people (and iOS smart punctuation) put between words ("가상-테스트·한의원",
+ * "가상_테스트_한의원", "St. Mary’s").
+ */
+const NAME_SEPARATOR = "[-_.·・/'\u2019\\s]";
+const NAME_SEPARATOR_RUN = new RegExp(`${NAME_SEPARATOR}+`, "gu");
 
-/** Whitespace-free comparison key shared by dedupe and pattern building. */
-const nameKey = (name: string) => normalizeText(name).replace(/\s+/gu, "");
+/** Separator-free comparison key shared by dedupe and pattern building. */
+const nameKey = (name: string) => normalizeText(name).replace(NAME_SEPARATOR_RUN, "");
 
 function compileNames(names: readonly string[] | undefined): RegExp | null {
   const patterns = new Map<string, number>();
   for (const name of names ?? []) {
     const chars = Array.from(nameKey(name));
     if (chars.length < MIN_KNOWN_NAME_CHARS) continue;
-    // Whitespace-tolerant: "가상테스트한의원" also matches "가상 테스트 한의원".
-    const body = chars.map(escapeRegExp).join("\\s*");
+    const body = chars.map(escapeRegExp).join(`${NAME_SEPARATOR}*`);
     // ASCII word edges get word boundaries ("Ann" must not hit "Annual"); Hangul
     // edges do not, because Korean particles attach directly ("…한의원에서").
     const lead = ASCII_ALNUM.test(chars[0]) ? "(?<![A-Za-z0-9])" : "";
@@ -191,8 +249,8 @@ function compileNames(names: readonly string[] | undefined): RegExp | null {
   return new RegExp(longestFirst.join("|"), "giu");
 }
 
-function compileContext(ctx: ScrubContext | undefined): CompiledContext {
-  return { clinic: compileNames(ctx?.clinicNames), person: compileNames(ctx?.personNames) };
+function compileContext(ctx: ScrubContext): CompiledContext {
+  return { clinic: compileNames(ctx.clinicNames), person: compileNames(ctx.personNames) };
 }
 
 /* ------------------------------------------------------------------ */
@@ -202,6 +260,8 @@ function compileContext(ctx: ScrubContext | undefined): CompiledContext {
 type Rule = {
   /** findPii category, or null for heuristic rules that only scrub. */
   category: PiiCategory | null;
+  /** The rule's pattern, when it is a single regex (used to keep note cuts outside matches). */
+  re?: RegExp;
   /** Runs on masked text (placeholders are TOKEN characters). */
   apply: (text: string, ctx: CompiledContext) => string;
 };
@@ -210,6 +270,7 @@ type Replacer = (match: string, ...groups: string[]) => string;
 
 const regexRule = (category: PiiCategory | null, re: RegExp, replacement: string | Replacer): Rule => ({
   category,
+  re,
   apply: (s) => (typeof replacement === "string" ? s.replace(re, replacement) : s.replace(re, replacement)),
 });
 
@@ -238,21 +299,49 @@ const RRN_RE = /(?<!\d)\d{6}[-\s]?[1-8]\d{6}(?!\d)/gu;
 
 const US_STATES =
   "AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC|PR";
-const DASHES = "\\u2010-\\u2015\\u2212";
-/** Between Korean digit groups: optional whitespace around at most one - . or dash variant. */
-const KO_SEP = `\\s*[-.${DASHES}]?\\s*`;
-const PLUS82_RE = new RegExp(
-  `(?<![\\w+])\\+82${KO_SEP}(?:\\(0\\)${KO_SEP})?0?(?:1[016789]|2|[3-6]\\d|70)${KO_SEP}\\d{3,4}${KO_SEP}\\d{4}(?!\\d)`,
-  "gu",
-);
+/**
+ * Between digit groups: one punctuation mark with optional spaces around it, or
+ * spaces. The two alternatives never overlap, so long whitespace runs stay linear.
+ */
+const GROUP_SEP = "(?:\\s*[-.·・]\\s*|\\s+)";
+const KO_SEP = `${GROUP_SEP}?`;
 /** A US "ST 02115-1234" ZIP+4 is not a Seoul landline. */
 const NOT_AFTER_US_STATE = `(?<!,\\s?(?:${US_STATES})\\s)`;
-const KO_MOBILE_RE = new RegExp(`(?<![\\d+])${NOT_AFTER_US_STATE}01[016789]${KO_SEP}\\d{3,4}${KO_SEP}\\d{4}(?!\\d)`, "gu");
-const KO_LANDLINE_RE = new RegExp(
-  `(?<![\\d+])${NOT_AFTER_US_STATE}0(?:2|[3-6]\\d|70)${KO_SEP}\\d{3,4}${KO_SEP}\\d{4}(?!\\d)`,
+/** +82 (or "82-" without the plus), then the domestic prefix with optional (0) / parentheses. */
+const PLUS82_RE = new RegExp(
+  `(?<![\\w+])(?:\\+82${KO_SEP}|82${GROUP_SEP})(?:\\(0\\)${KO_SEP})?\\(?0?(?:1[016789]|2|[3-6]\\d|70|80)\\)?` +
+    `${KO_SEP}\\d{3,4}${KO_SEP}\\d{4}(?!\\d)`,
   "gu",
 );
-const US_SEP = `[-.\\s${DASHES}]`;
+/** Mobile 01X with an optional bracketed prefix: "(010) 9876-5432", "(010)-1234-5678". */
+const KO_MOBILE_RE = new RegExp(
+  `(?<![\\d+])${NOT_AFTER_US_STATE}\\(?01[016789]\\)?${KO_SEP}\\d{3,4}${KO_SEP}\\d{4}(?!\\d)`,
+  "gu",
+);
+/** Landline/VoIP/toll-free/safe numbers (02, 0[3-6]X, 070, 080, 050X), optionally bracketed: "(02) 555-1234", "031)1234-5678". */
+const KO_LANDLINE_RE = new RegExp(
+  `(?<![\\d+])${NOT_AFTER_US_STATE}\\(?0(?:2|50\\d|[3-6]\\d|70|80)\\)?${KO_SEP}\\d{3,4}${KO_SEP}\\d{4}(?!\\d)`,
+  "gu",
+);
+const REP_NUMBER_UNIT =
+  "(?:kcal|cal|kj|칼로리|킬로칼로리|보|걸음|steps?|ml|mg|mcg|kg|g|iu|원|won|개|분|회|시간|초|일|cc|km|m|미터|%|퍼센트)";
+/**
+ * Korean representative numbers 15XX/16XX/18XX-XXXX (1588-1234, 1644 1234),
+ * unless a unit or a range follows ("1600-1800kcal", "1500-1600보", "1600-1800 kcal").
+ */
+const REP_NUMBER_RE = new RegExp(
+  `(?<![\\d+.,])1[568]\\d{2}${KO_SEP}\\d{4}(?!\\d)(?![.,]\\d)(?!\\s*[-~]\\s*\\d)(?!${REP_NUMBER_UNIT})` +
+    `(?!\\s+${REP_NUMBER_UNIT}(?![가-힣a-z]))`,
+  "giu",
+);
+/** A round ascending pair ≤ 1000 apart ("1600-1800") reads as a calorie/step range, not a number. */
+function repNumberReplacer(match: string): string {
+  const digits = match.replace(/\D/gu, "");
+  const from = Number(digits.slice(0, 4));
+  const to = Number(digits.slice(4));
+  return to > from && to - from <= 1000 && from % 100 === 0 && to % 100 === 0 ? match : TOKEN.phone;
+}
+const US_SEP = "[-.\\s]";
 const US_PHONE_RE = new RegExp(
   `(?<![\\d+])(?:\\+?1${US_SEP}?)?(?:\\(\\d{3}\\)\\s?|\\d{3}${US_SEP})\\d{3}${US_SEP}\\d{4}(?!\\d)`,
   "gu",
@@ -263,6 +352,13 @@ const intlPhoneReplacer = (match: string) => {
   const digits = match.replace(/\D/g, "").length;
   return digits >= 8 && digits <= 15 ? TOKEN.phone : match;
 };
+/**
+ * Contiguous 10–11-digit runs: Korean numbers starting with 0/1 (01012345678,
+ * 0212345678, 15551234567) and US 10-digit numbers (5551234567). Shorter runs
+ * (dates like 20261201, 7-digit "5551234") are kept on purpose: too ambiguous.
+ */
+/** ASCII word boundaries, so ids/hex tokens ("0123456789abcdef…") never count as phones. */
+const CONTIGUOUS_PHONE_RE = /(?<![\w+.,])(?:[01]\d{9,10}|[2-9]\d{9})(?!\w)(?![.,]\d)/gu;
 
 /* 6. Addresses ------------------------------------------------------ */
 
@@ -291,26 +387,41 @@ const roadReplacer = (match: string, road: string) => (ROAD_STOP.has(road) ? mat
 
 const KO_LOT_RE = /(?<![가-힣0-9])[가-힣][가-힣0-9]*?(?:동|리|가)\s?(?:산\s?)?\d{1,5}(?:-\d{1,5})?\s?번지/gu;
 
-/** Activity/medical words ending in 동 that are not neighborhoods ("운동 1-2"). */
+/**
+ * Whole words ending in 동 that are activities/medical terms, not neighborhoods
+ * ("운동 1-2", "이동 중"). Matched as whole words so real dongs such as 대연동
+ * or 효자동 are not stopped by a suffix; compounds ending in 운동 (근력운동,
+ * 장운동) are the one suffix family kept, since no dong name ends in 운동.
+ */
 const DONG_STOP_RE =
-  /(?:운동|활동|이동|행동|노동|감동|충동|진동|변동|태동|연동|자동|공동|작동|출동|소동|난동|파동|박동|맥동|유동|거동|기동|율동|요동|약동|아동|혼동|선동|발동|가동|구동|부동|동동)$/u;
+  /^(?:[가-힣]*운동|활동|이동|행동|노동|감동|충동|진동|변동|태동|연동|자동|공동|작동|출동|소동|난동|파동|박동|심박동|심장박동|맥동|유동|거동|기동|율동|요동|약동|아동|혼동|선동|발동|가동|구동|부동|동동)$/u;
+/**
+ * Lot address with a hyphenated number, optionally led by its 구/시/군
+ * ("분당구 정자동 178-1", "성수동2가 123-4"). A district word right before the
+ * 동 word overrides DONG_STOP_RE ("수지구 이동 12-3", "제주시 연동 312-1").
+ */
 const KO_DONG_LOT_RE = new RegExp(
-  `(?<![가-힣0-9])([가-힣][가-힣0-9]*?동)\\s?\\d{1,5}-\\d{1,5}${KO_AFTER_NUMBER}`,
+  `(?<![가-힣0-9])(([가-힣]{1,4}?(?:구|시|군))\\s+)?([가-힣][가-힣0-9]*?동(?:\\d{1,2}가)?)\\s?\\d{1,5}-\\d{1,5}${KO_AFTER_NUMBER}`,
   "gu",
 );
-const dongLotReplacer = (match: string, dong: string) => (DONG_STOP_RE.test(dong) ? match : TOKEN.address);
+function dongLotReplacer(match: string, districtPart: string | undefined, district: string | undefined, dong: string): string {
+  if (district !== undefined && !REGION_STOP_RE.test(district)) return TOKEN.address;
+  if (DONG_STOP_RE.test(dong)) return match;
+  return (districtPart ?? "") + TOKEN.address;
+}
 
 const KO_APT_RE = /(?<!\d)\d{1,4}\s?동\s?\d{1,5}\s?호/gu;
 
-/** Common words ending in 시/군/구 that are not districts ("서울 친구", "서울 다시"). */
+/** Whole words ending in 시/군/구 that are not districts ("서울 친구", "서울 다시"). */
 const REGION_STOP_RE =
-  /(?:친구|식구|가구|도구|연구|요구|입구|출구|기구|야구|축구|농구|배구|탁구|족구|장구|창구|완구|문구|공구|전구|지구|안구|혈구|림프구|호중구|다시|역시|혹시|잠시|당시|동시|즉시|항시|임시|일시|정시|몇시|한시|두시|세시|네시|감시|무시|표시|지시|제시|개시|도시|수시|평시|상시|아군|국군|해군|공군|육군|장군)$/u;
+  /^(?:친구|식구|가구|도구|연구|요구|입구|출구|기구|야구|축구|농구|배구|탁구|족구|장구|창구|완구|문구|공구|전구|지구|안구|혈구|백혈구|적혈구|림프구|호중구|단핵구|다시|역시|혹시|잠시|당시|동시|즉시|항시|임시|일시|정시|몇시|한시|두시|세시|네시|감시|무시|표시|지시|제시|개시|도시|수시|평시|상시|아군|국군|해군|공군|육군|장군)$/u;
 const KO_REGION_L1 =
   "(?:서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주|충청북|충청남|전라북|전라남|경상북|경상남)(?:특별자치시|특별자치도|특별시|광역시|시|도)?";
 const KO_REGION_RE = new RegExp(
   `(?<![가-힣])${KO_REGION_L1}((?:\\s+[가-힣]{1,4}?(?:시|군|구)){1,2})(\\s+([가-힣][가-힣0-9]{0,4}?동))?`,
   "gu",
 );
+/** Without a lot number, an activity word after the district stays text ("서울시 강남구 운동"). */
 function regionReplacer(match: string, levels: string, dongPart: string | undefined, dong: string | undefined): string {
   if (levels.trim().split(/\s+/u).some((level) => REGION_STOP_RE.test(level))) return match;
   return dong !== undefined && DONG_STOP_RE.test(dong) ? TOKEN.address + dongPart : TOKEN.address;
@@ -354,7 +465,7 @@ function absorbAddressPrefixes(text: string): string {
 const US_STREET_SUFFIX =
   `(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr(?!\\.?\\s+(?:${TOKEN.person}|(?!(?:Apt|Apartment|Suite|Ste|Unit)\\b)[A-Z]))|Lane|Ln|Court|Ct|Way|Place|Pl)`;
 const US_STREET_RE = new RegExp(
-  `(?<![\\w-])\\d{1,6}\\s+(?:(?:[A-Z][A-Za-z'’-]*|\\d+(?:st|nd|rd|th))\\.?\\s+){1,4}${US_STREET_SUFFIX}\\b\\.?` +
+  `(?<![\\w-])\\d{1,6}\\s+(?:(?:[A-Z][A-Za-z'-]*|\\d+(?:st|nd|rd|th))\\.?\\s+){1,4}${US_STREET_SUFFIX}\\b\\.?` +
     `(?:\\s+(?:N|S|E|W|NE|NW|SE|SW)\\b\\.?)?(?:,?\\s*(?:Apt|Apartment|Suite|Ste|Unit|#)\\.?\\s*#?\\s*[A-Za-z0-9-]+)?`,
   "gu",
 );
@@ -397,7 +508,7 @@ function isGenericKoFacility(name: string): boolean {
 const koFacilityReplacer = (match: string, name: string) => (isGenericKoFacility(name) ? match : TOKEN.clinic);
 
 const EN_FACILITY_RE =
-  /(?<![A-Za-z])((?:[A-Z][A-Za-z0-9'’&./-]*\s+){1,5})(?:Women['’]s Clinic|Medical Center|Clinic|Hospital)(?![A-Za-z])/gu;
+  /(?<![A-Za-z])((?:[A-Z][A-Za-z0-9'&./-]*\s+){1,5})(?:Women's Clinic|Medical Center|Clinic|Hospital)(?![A-Za-z])/gu;
 /** Leading words that are sentence context, kept in the output ("The [clinic]"). */
 const EN_LEAD_WORDS = new Set([
   "The", "A", "An", "My", "Our", "Your", "His", "Her", "Their", "This", "That", "Same", "New", "Old", "Another",
@@ -430,59 +541,133 @@ const KO_SURNAMES_TWO = ["남궁", "황보", "제갈", "선우", "독고", "사�
  */
 const KO_SURNAMES_ONE =
   "김이박최정강조윤장임한오서신권황안송류유전홍고문양손배백허남심노하곽성차주우구민진나지엄채원천방공현함변염추도소석선설마길연위표기반라왕금옥육인맹탁국은편용경봉";
-const KO_ROLE_TITLES = ["간호사님", "간호사", "원장님", "원장", "선생님", "선생", "교수님", "교수", "실장님", "실장"];
+const KO_SURNAME_ALT = `${KO_SURNAMES_TWO.join("|")}|[${KO_SURNAMES_ONE}]`;
+/** Role titles allow a surname alone ("김원장님", "김쌤이", "박 쌤"). */
+const KO_ROLE_TITLES = ["간호사님", "간호사", "원장님", "원장", "선생님", "선생", "교수님", "교수", "실장님", "실장", "쌤", "샘"];
 const KO_HONORIFICS = ["씨", "님"];
-const KO_TITLE_ALT = [...KO_ROLE_TITLES, ...KO_HONORIFICS].join("|");
-const KO_PERSON_RE = new RegExp(
-  `(?<![가-힣])(${KO_SURNAMES_TWO.join("|")}|[${KO_SURNAMES_ONE}])([가-힣]{0,2}?)( ?)(${KO_TITLE_ALT})`,
-  "gu",
-);
+/** 쌤통 (serves you right), 샘물/샘플/샘나 (spring water, sample, jealous) are not titles. */
+const KO_TITLE_GUARD: Record<string, string> = { 쌤: "(?!통)", 샘: "(?![물플나솟터])" };
+const KO_TITLE_ALT = [...KO_ROLE_TITLES, ...KO_HONORIFICS].map((t) => t + (KO_TITLE_GUARD[t] ?? "")).join("|");
+const KO_PERSON_RE = new RegExp(`(?<![가-힣])(${KO_SURNAME_ALT})([가-힣]{0,2}?)( ?)(${KO_TITLE_ALT})`, "gu");
 
 /** Whole words (surname+given, or with the title root) that are not names. */
 const KO_NOT_NAME_WORDS = new Set(["한의원", "한의대", "도우미", "금요일", "지난주", "이번주", "정교수", "조교수"]);
 /**
- * Last syllables that mark a particle/adjective/profession, not a given name
- * ("오후에 원장님", "유명한 선생님", "한의사 선생님", "전문의 선생님", "정신과 선생님").
- * Common name endings (은, 이, 가, 서, 나) are NOT listed; see KO_NOT_NAME_PREFIXES.
+ * Last syllables that mark a particle/adjective/profession/casual verb ending,
+ * not a given name ("오후에 원장님", "유명한 선생님", "한의사 선생님",
+ * "전문의 선생님", "정신과 선생님", "의사 추천함"). Common name endings
+ * (은, 이, 가, 서, 나) are NOT listed; see KO_NOT_NAME_PREFIXES.
  */
 const KO_GIVEN_LAST_BLOCK = new Set([
-  ..."는을를에엔께때의과와랑로도만한운던된할사대장번실달적들터려데면고며게",
+  ..."는을를에엔께때의과와랑로도만한운던된할사대장번실달적들터려데면고며게님함됨옴음줌짐심봄",
 ]);
-/** Leading two syllables of common words (time words, family, clinic terms) that are not names. */
+/**
+ * Leading two syllables of common words (time words, family, clinic terms) that
+ * are not names. Prefixes of popular full names (이건우, 이제훈, 정도윤, 한주원)
+ * are deliberately absent.
+ */
 const KO_NOT_NAME_PREFIXES = new Set([
-  "오늘", "오전", "오후", "오랜", "이번", "이전", "이제", "이후", "이거", "이건", "이게", "이분", "이틀", "이따",
-  "지난", "지금", "주말", "주사", "나중", "하루", "하나", "우리", "한번", "한약", "한방", "한의", "한참", "한달",
-  "한주", "정말", "정도", "진짜", "진료", "진맥", "진찰", "원래", "전화", "전에", "전부", "남편", "남친", "남자",
-  "엄마", "오빠", "고모", "이모", "신랑", "방문", "문진", "조금", "차라", "금방", "금요", "마침", "성함", "기분",
-  "기억", "소개",
+  "오늘", "오전", "오후", "오랜", "이번", "이전", "이후", "이거", "이게", "이분", "이틀", "이따", "이야", "이름",
+  "지난", "지금", "지시", "주말", "주사", "나중", "하루", "하나", "우리", "한번", "한약", "한방", "한의", "한참",
+  "한달", "한마", "정말", "진짜", "진료", "진맥", "진찰", "진단", "원래", "전화",
+  "전에", "전부", "남편", "남친", "남자", "엄마", "오빠", "고모", "고민", "이모", "신랑", "방문", "문진", "조금",
+  "차라", "금방", "금요", "마침", "성함", "기분", "기억", "소개", "소견",
 ]);
+
+/**
+ * One-syllable surname → surname alone (role titles only) or + 2-syllable given
+ * name; two-syllable surname → + 0–2 syllables (honorifics need ≥ 1).
+ */
+function hasKoNameShape(surname: string, given: string, isRole: boolean): boolean {
+  const g = given.length;
+  return surname.length === 2 ? isRole || g > 0 : g === 2 || (isRole && g === 0);
+}
+
+function isNotAKoName(surname: string, given: string, titleRoot: string): boolean {
+  const word = surname + given;
+  return (
+    KO_NOT_NAME_WORDS.has(word) ||
+    KO_NOT_NAME_WORDS.has(word + titleRoot) ||
+    KO_GIVEN_LAST_BLOCK.has(given.slice(-1)) ||
+    KO_NOT_NAME_PREFIXES.has(word.slice(0, 2))
+  );
+}
 
 function koPersonReplacer(match: string, surname: string, given: string, space: string, title: string): string {
   const isRole = !KO_HONORIFICS.includes(title);
-  const g = given.length;
-  // Shape: one-syllable surname → surname alone (role titles only) or + 2-syllable
-  // given name; two-syllable surname → + 0–2 syllables (honorifics need ≥ 1).
-  const validShape = surname.length === 2 ? isRole || g > 0 : g === 2 || (isRole && g === 0);
-  const word = surname + given;
-  const notAName =
-    KO_NOT_NAME_WORDS.has(word) ||
-    KO_NOT_NAME_WORDS.has(word + title.replace(/님$/u, "")) ||
-    KO_GIVEN_LAST_BLOCK.has(given.slice(-1)) ||
-    KO_NOT_NAME_PREFIXES.has(word.slice(0, 2));
-  return validShape && !notAName ? TOKEN.person + space + title : match;
+  return hasKoNameShape(surname, given, isRole) && !isNotAKoName(surname, given, title.replace(/님$/u, ""))
+    ? TOKEN.person + space + title
+    : match;
+}
+
+/**
+ * Titles written BEFORE a surname-led name: "한의사 김지영", "원장 김지영이",
+ * "닥터 김". The name must end at a word boundary or a particle, and "의사 한 명"
+ * (a count) is not "Doctor Han".
+ */
+const KO_PREFIX_TITLES = "한의사|부원장|대표원장|원장|닥터|의사";
+const KO_NAME_FOLLOWER = "(?:께서|에게|한테|이랑|이|가|은|는|을|를|의|도|만|께|랑|과|와|님|씨)";
+const KO_COUNTER = "(?:명|분|번|가지|개월|달|주|시간)";
+const KO_PREFIXED_PERSON_RE = new RegExp(
+  `(?<![가-힣])(${KO_PREFIX_TITLES})( ?)(${KO_SURNAME_ALT})([가-힣]{0,2}?)` +
+    `(?=(${KO_NAME_FOLLOWER})|$|[^가-힣\\s]|\\s(?!${KO_COUNTER}))`,
+  "gu",
+);
+/** A surname alone plus a particle can spell an ordinary word ("의사 정도면" = 정도). */
+const KO_SURNAME_PARTICLE_WORDS = new Set(["정도", "진도", "한도", "강도", "고도", "주도", "조도", "정의", "한가"]);
+function koPrefixedPersonReplacer(
+  match: string,
+  title: string,
+  space: string,
+  surname: string,
+  given: string,
+  follower: string | undefined,
+): string {
+  const particleWord = given === "" && KO_SURNAME_PARTICLE_WORDS.has(surname + (follower ?? ""));
+  return hasKoNameShape(surname, given, true) && !isNotAKoName(surname, given, "") && !particleWord
+    ? title + space + TOKEN.person
+    : match;
 }
 
 /** Romanized Korean surnames before a Korean title (Konglish: "Kim 원장님", "Jiyoung Park 선생님"). */
 const ROMAN_SURNAMES =
   "Kim|Lee|Yi|Park|Choi|Jung|Jeong|Chung|Kang|Cho|Jo|Yoon|Yun|Jang|Chang|Lim|Im|Han|Oh|Seo|Suh|Shin|Kwon|Hwang|Ahn|Song|Yoo|Yu|Ryu|Hong|Jeon|Jun|Ko|Moon|Yang|Son|Sohn|Bae|Baek|Heo|Nam|Shim|Noh|Roh|Ha|Kwak|Sung|Cha|Joo|Woo|Koo|Min|Jin|Na|Ji|Chae|Won|Chun|Bang|Kong|Hyun|Byun|Yeo|Seok|Namgoong|Hwangbo|Jegal|Sunwoo|Dokgo";
+const ROMAN_SURNAME_SET = new Set(ROMAN_SURNAMES.split("|").map((s) => s.toLowerCase()));
 const ROMAN_KO_PERSON_RE = new RegExp(
   `(?<![A-Za-z])(?:[A-Z][a-z]+[ -])?(?:${ROMAN_SURNAMES})(?:[ -][A-Z][a-z]+(?:-[a-z]+)?)?(?![A-Za-z])( ?)(${KO_TITLE_ALT})`,
   "gu",
 );
 
-/** English titles keep the title: "Dr. Kim Jiyoung" → "Dr. [person]". */
-const EN_PERSON_RE =
-  /(?<![A-Za-z])(Dr|Mr|Mrs|Ms|Mx|Prof|Professor|Doctor)(\.?\s+)(?:[A-Z][A-Za-z]+(?:[-'’](?!s\b)[A-Za-z]+)*(?:[ \t]+[A-Z][A-Za-z]+(?:[-'’](?!s\b)[A-Za-z]+)*)?|[가-힣]{1,4})/gu;
+/**
+ * English titles, case-insensitive ("Dr. Kim", "dr kim", "DR. KIM"); the title
+ * is kept ("Dr. [person]"). A name word is capitalized (or all caps) or a
+ * romanized Korean surname, so "MS diagnosis" and "dr said" stay text. One
+ * apostrophe after the first letter is part of a name (O'Brien); a possessive
+ * 's is not ("Ms. [person]'s clinic").
+ */
+const EN_TITLES = "dr|mr|mrs|ms|mx|prof|professor|doctor";
+const EN_NAME_WORD = "[a-z](?:'(?!s\\b))?[a-z]+(?:-[a-z]+)*";
+const EN_PERSON_RE = new RegExp(
+  `(?<![a-z])(${EN_TITLES})(\\.?\\s+)(${EN_NAME_WORD}|[가-힣]{1,4})((?:[ \\t]+(?!(?:${EN_TITLES})\\b)${EN_NAME_WORD})?)`,
+  "giu",
+);
+/** Words that follow a title but are not names. */
+const EN_NOT_NAME_WORDS = new Set([
+  "said", "says", "told", "tells", "recommended", "recommends", "prescribed", "prescribes", "gave", "gives", "wants",
+  "wanted", "thinks", "thought", "was", "is", "will", "would", "could", "should", "and", "or", "the", "a", "an",
+  "appointment", "appt", "visit", "visited", "office", "today", "tomorrow", "yesterday", "at", "in", "on", "to",
+  "for", "with", "about", "also", "again", "just", "only", "then", "now", "if", "but", "so", "as", "asked", "asks",
+  "suggested", "suggests", "called", "calls", "did", "does", "has", "had", "have", "ordered", "orders", "checked",
+  "checks", "saw", "sees", "noted", "mentioned", "explained", "here", "there", "this", "that", "my", "your", "our",
+  "his", "her", "their", "clinic", "hospital", "please", "thanks",
+]);
+const isEnNameWord = (word: string) =>
+  /^[가-힣]/u.test(word) ||
+  (!EN_NOT_NAME_WORDS.has(word.toLowerCase()) && (/^[A-Z]/u.test(word) || ROMAN_SURNAME_SET.has(word.toLowerCase())));
+function enPersonReplacer(match: string, title: string, sep: string, first: string, rest: string): string {
+  if (!isEnNameWord(first)) return match;
+  return title + sep + TOKEN.person + (rest !== "" && isEnNameWord(rest.trim()) ? "" : rest);
+}
 
 /* ------------------------------------------------------------------ */
 /* Ordered pipeline                                                    */
@@ -494,7 +679,7 @@ const RULES: readonly Rule[] = [
   regexRule("link", BARE_DOMAIN_RE, linkReplacer),
   // 2. emails
   regexRule("email", EMAIL_RE, TOKEN.email),
-  // 3. known names (longest first, case-insensitive, whitespace-tolerant)
+  // 3. known names (longest first, case-insensitive, separator-tolerant)
   { category: "known_clinic", apply: (s, c) => (c.clinic ? s.replace(c.clinic, TOKEN.clinic) : s) },
   { category: "known_person", apply: (s, c) => (c.person ? s.replace(c.person, TOKEN.person) : s) },
   // 4. ids
@@ -505,8 +690,10 @@ const RULES: readonly Rule[] = [
   regexRule("phone", PLUS82_RE, TOKEN.phone),
   regexRule("phone", KO_MOBILE_RE, TOKEN.phone),
   regexRule("phone", KO_LANDLINE_RE, TOKEN.phone),
+  regexRule("phone", REP_NUMBER_RE, repNumberReplacer),
   regexRule("phone", US_PHONE_RE, TOKEN.phone),
   regexRule("phone", INTL_PHONE_RE, intlPhoneReplacer),
+  regexRule("phone", CONTIGUOUS_PHONE_RE, TOKEN.phone),
   // 6. addresses
   //    most specific first, so region words are folded in afterwards
   regexRule("address", KO_LOT_RE, TOKEN.address),
@@ -523,11 +710,14 @@ const RULES: readonly Rule[] = [
   regexRule(null, EN_FACILITY_RE, enFacilityReplacer),
   // 8. titled person names (heuristic; scrub only)
   regexRule(null, KO_PERSON_RE, koPersonReplacer),
+  regexRule(null, KO_PREFIXED_PERSON_RE, koPrefixedPersonReplacer),
   regexRule(null, ROMAN_KO_PERSON_RE, `${TOKEN.person}$1$2`),
-  regexRule(null, EN_PERSON_RE, `$1$2${TOKEN.person}`),
+  regexRule(null, EN_PERSON_RE, enPersonReplacer),
 ];
 
 const DETECT_RULES = RULES.filter((r): r is Rule & { category: PiiCategory } => r.category !== null);
+/** Every single-regex rule, scrub-only heuristics included. */
+const RULE_PATTERNS: readonly RegExp[] = RULES.flatMap((r) => (r.re ? [r.re] : []));
 const ADJACENT_ADDRESSES = new RegExp(`${TOKEN.address}(?:[\\s,]*${TOKEN.address})+`, "gu");
 
 /** One pass over masked text (placeholders are TOKEN characters). */
@@ -577,29 +767,74 @@ export function buildScrubContext(
   };
 }
 
-/** Redacts PII from free text. Deterministic and idempotent. */
-export function scrubText(text: string, ctx?: ScrubContext): string {
+/** Redacts PII from free text. Deterministic and idempotent. Pass `{}` when no names apply. */
+export function scrubText(text: string, ctx: ScrubContext): string {
   return scrubCompiled(text, compileContext(ctx));
 }
 
-/** Cuts to `max` UTF-16 units without splitting a surrogate pair or a placeholder. */
-function capLength(text: string, max: number): string {
-  if (text.length <= max) return text;
-  const last = text.charCodeAt(max - 1);
-  const cut = last >= 0xd800 && last <= 0xdbff ? max - 1 : max;
-  const open = text.lastIndexOf("[", cut - 1);
-  const splitsPlaceholder =
-    open !== -1 && PLACEHOLDER_VALUES.some((p) => text.startsWith(p, open) && open + p.length > cut);
-  return text.slice(0, splitsPlaceholder ? open : cut).trimEnd();
+const collapseWhitespace = (text: string) => text.replace(/\s+/gu, " ").trim();
+
+/** Start of a `re` match that spans `cut`, or `cut` when none does. */
+function startOfMatchAcross(text: string, cut: number, re: RegExp): number {
+  for (const m of text.matchAll(re)) {
+    if (m.index >= cut) break;
+    if (m.index + m[0].length > cut) return m.index;
+  }
+  return cut;
 }
 
+/**
+ * Caps RAW (normalized, collapsed) note text at `max` UTF-16 units, before any
+ * scrubbing, so a cut can never turn scrubbed text into a new PII-shaped tail.
+ * The cut never splits a surrogate pair, never ends inside a word, and never
+ * ends inside anything a scrub rule or a ctx name matches in the full text
+ * ("…010 1234" of "010 1234 5678", "가상 테스트" of "가상 테스트 한의원"): such a
+ * fragment could be partial PII that no rule recognizes, so it is dropped whole.
+ */
+function capRawNote(text: string, max: number, ctx: CompiledContext): string {
+  if (text.length <= max) return text;
+  let cut = max;
+  const last = text.charCodeAt(cut - 1);
+  if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+  if (text[cut] !== " ") {
+    const space = text.lastIndexOf(" ", cut);
+    if (space !== -1) cut = space;
+  }
+  const patterns = [...RULE_PATTERNS, ...[ctx.clinic, ctx.person].filter((re): re is RegExp => re !== null)];
+  let moved = true;
+  while (moved) {
+    moved = false;
+    for (const re of patterns) {
+      const start = startOfMatchAcross(text, cut, re);
+      if (start < cut) {
+        cut = start;
+        moved = true;
+      }
+    }
+  }
+  return text.slice(0, cut).trimEnd();
+}
+
+/**
+ * collapse → cap the RAW text → scrub → collapse. Placeholders can be longer
+ * than what they replace ("Dr. Li" → "Dr. [person]"), so the raw cap shrinks
+ * until the scrubbed note fits RAW_NOTE_MAX_CHARS; the result is therefore a
+ * fixed point and sanitizeNote is idempotent. Scrubbed text is never cut.
+ */
 function sanitizeNoteCompiled(rawNote: string, ctx: CompiledContext): string {
-  const collapsed = rawNote.replace(/\s+/gu, " ").trim();
-  return capLength(scrubCompiled(collapsed, ctx).replace(/\s+/gu, " ").trim(), RAW_NOTE_MAX_CHARS);
+  const collapsed = collapseWhitespace(normalizeText(rawNote));
+  let limit = RAW_NOTE_MAX_CHARS;
+  let out = collapseWhitespace(scrubCompiled(capRawNote(collapsed, limit, ctx), ctx));
+  while (out.length > RAW_NOTE_MAX_CHARS) {
+    // Shrink proportionally to the expansion, always by at least one unit.
+    limit = Math.min(limit - 1, Math.floor((limit * RAW_NOTE_MAX_CHARS) / out.length));
+    out = collapseWhitespace(scrubCompiled(capRawNote(collapsed, limit, ctx), ctx));
+  }
+  return out;
 }
 
 /** Alias with note-specific trimming: collapse runs of whitespace, trim, cap at RAW_NOTE_MAX_CHARS. */
-export function sanitizeNote(rawNote: string, ctx?: ScrubContext): string {
+export function sanitizeNote(rawNote: string, ctx: ScrubContext): string {
   return sanitizeNoteCompiled(rawNote, compileContext(ctx));
 }
 
@@ -617,9 +852,9 @@ function summarizeRegimen(regimen: RegimenSummary, ctx: CompiledContext): Regime
 /**
  * Regimen → RegimenSummary: drops id, clinicName, notes, createdAt; scrubs label
  * and every focusTags entry. The regimen's own clinicName is always added to the
- * scrub context, so it is redacted from its label even without a ctx.
+ * scrub context, so it is redacted from its label even with an empty ctx.
  */
-export function toLlmRegimenSummary(regimen: Regimen, ctx?: ScrubContext): RegimenSummary {
+export function toLlmRegimenSummary(regimen: Regimen, ctx: ScrubContext): RegimenSummary {
   return summarizeRegimen(regimen, compileContext(buildScrubContext([regimen], ctx)));
 }
 
@@ -629,7 +864,7 @@ export function toLlmRegimenSummary(regimen: Regimen, ctx?: ScrubContext): Regim
  * rebuilt from its schema keys, so unknown keys (e.g., a stray clinicName) are dropped.
  * Numbers/dates/enums are copied unchanged.
  */
-export function sanitizeWindowStats(stats: WindowStats, ctx?: ScrubContext): WindowStats {
+export function sanitizeWindowStats(stats: WindowStats, ctx: ScrubContext): WindowStats {
   const c = compileContext(ctx);
   const t = stats.constitutionalTrends;
   type Half = WindowStats["constitutionalTrends"]["firstHalf"];
@@ -654,6 +889,7 @@ export function sanitizeWindowStats(stats: WindowStats, ctx?: ScrubContext): Win
     anchorType: stats.anchorType,
     anchorDate: stats.anchorDate,
     guardrailLevel: stats.guardrailLevel,
+    countSuppressedReason: stats.countSuppressedReason,
     hanYakAdherence: {
       daysWithAnyDose: stats.hanYakAdherence.daysWithAnyDose,
       daysWithFullTwoDoses: stats.hanYakAdherence.daysWithFullTwoDoses,
@@ -716,7 +952,7 @@ function sanitizeBodySignals(signals: BodySignals, ctx: CompiledContext): BodySi
 }
 
 /** LLM-safe "today so far" (SPEC §5.1). null → null. */
-export function sanitizeDayContext(log: DailyLog | null, ctx?: ScrubContext): LlmDayContext | null {
+export function sanitizeDayContext(log: DailyLog | null, ctx: ScrubContext): LlmDayContext | null {
   if (!log) return null;
   const c = compileContext(ctx);
   return {
@@ -738,13 +974,30 @@ function detectInString(text: string, ctx: CompiledContext, found: Set<string>):
   }
 }
 
+/** What JSON.stringify would actually send, or undefined when it throws (cycles, BigInt) or yields nothing. */
+function serializedForm(payload: unknown): unknown {
+  try {
+    return JSON.parse(JSON.stringify(payload)) as unknown;
+  } catch {
+    // Not serializable as a whole: the original-graph walk still covers it.
+    return undefined;
+  }
+}
+
 /**
- * Deep-walks any JSON-like payload (strings, numbers, object keys and values,
- * arrays). Returns sorted, unique category codes, never values:
+ * Deep-walks a payload and returns sorted, unique category codes, never values:
  * PiiCategory | "forbidden_key:<keyName>" (keys matched case-insensitively,
  * reported by canonical name). Heuristic facility/person rules are scrub-only.
+ *
+ * Both what would actually be sent (JSON.parse(JSON.stringify(payload)), so a
+ * toJSON() that emits PII is caught) and the original object graph are walked,
+ * and the categories are unioned. Map and Set serialize to {} and so never reach
+ * the LLM verbatim, but their entries are still scanned in the original-graph
+ * walk (privacy-first: a later serializer may expand them). Strings, numbers,
+ * bigints, object keys, array items and Map keys/values are scanned; cycles are
+ * visited once.
  */
-export function findPii(payload: unknown, ctx?: ScrubContext): string[] {
+export function findPii(payload: unknown, ctx: ScrubContext): string[] {
   const c = compileContext(ctx);
   const found = new Set<string>();
   const seen = new WeakSet<object>();
@@ -753,8 +1006,15 @@ export function findPii(payload: unknown, ctx?: ScrubContext): string[] {
     if (typeof value === "number" || typeof value === "bigint") return detectInString(String(value), c, found);
     if (typeof value !== "object" || value === null || seen.has(value)) return;
     seen.add(value);
-    if (Array.isArray(value)) {
+    if (Array.isArray(value) || value instanceof Set) {
       for (const item of value) visit(item);
+      return;
+    }
+    if (value instanceof Map) {
+      for (const [key, child] of value) {
+        visit(key);
+        visit(child);
+      }
       return;
     }
     for (const [key, child] of Object.entries(value)) {
@@ -764,12 +1024,13 @@ export function findPii(payload: unknown, ctx?: ScrubContext): string[] {
       visit(child);
     }
   };
+  visit(serializedForm(payload));
   visit(payload);
   return [...found].sort();
 }
 
 /** Throws PiiLeakError (message lists categories only) if findPii returns anything. */
-export function assertNoPii(payload: unknown, ctx?: ScrubContext): void {
+export function assertNoPii(payload: unknown, ctx: ScrubContext): void {
   const categories = findPii(payload, ctx);
   if (categories.length > 0) throw new PiiLeakError(categories);
 }

@@ -1,6 +1,12 @@
 /**
  * Amenorrhea & anchor counter (SPEC §4.1). Pure: `today` is passed in.
  *
+ * - Active pill regimen (checked first, overrides everything below): while any
+ *   isBaselinePillStop regimen has startedAt <= today and (endedAt null or
+ *   endedAt > today), the count is suppressed: anchor fields and
+ *   daysWithoutNaturalBleed are null, guardrailLevel 'none',
+ *   countSuppressedReason 'active_pill_regimen'. endedAt === today is NOT
+ *   active (the pill stopped today → pill_stop anchor, Day 0).
  * - Candidates (dates <= today only): latest natural_period log, latest
  *   withdrawal_bleed log, latest endedAt of an isBaselinePillStop regimen.
  * - Anchor = most recent candidate; same-date ties follow ANCHOR_TIE_BREAK_ORDER.
@@ -22,6 +28,7 @@ import {
   type ComputeAmenorrheaState,
   type GuardrailLevel,
   type IsoDate,
+  type Regimen,
 } from "./types";
 
 type CandidateType = (typeof ANCHOR_TIE_BREAK_ORDER)[number];
@@ -42,6 +49,18 @@ export function guardrailLevelFor(days: number | null): GuardrailLevel {
   return "none";
 }
 
+/**
+ * A baseline pill regimen still being taken on `today`: started on or before
+ * today and not yet stopped (endedAt null or after today). A pill that stops
+ * today is no longer active; it becomes the pill_stop anchor at Day 0.
+ */
+export function isActivePillRegimen(
+  regimen: Pick<Regimen, "startedAt" | "endedAt" | "isBaselinePillStop">,
+  today: IsoDate,
+): boolean {
+  return regimen.isBaselinePillStop && regimen.startedAt <= today && (regimen.endedAt === null || regimen.endedAt > today);
+}
+
 export const computeAmenorrheaState: ComputeAmenorrheaState = ({ today, logs, regimens }) => {
   assertIsoDate(today);
 
@@ -51,6 +70,7 @@ export const computeAmenorrheaState: ComputeAmenorrheaState = ({ today, logs, re
     pill_stop: null,
   };
   let earliestRecord: IsoDate | null = null;
+  let pillActive = false;
 
   for (const log of logs) {
     assertIsoDate(log.logDate);
@@ -63,10 +83,25 @@ export const computeAmenorrheaState: ComputeAmenorrheaState = ({ today, logs, re
 
   for (const regimen of regimens) {
     assertRegimenDates(regimen);
+    if (isActivePillRegimen(regimen, today)) pillActive = true;
     if (regimen.startedAt <= today) earliestRecord = minIsoDate(earliestRecord, regimen.startedAt);
     if (regimen.isBaselinePillStop && regimen.endedAt !== null && regimen.endedAt <= today) {
       latest.pill_stop = maxIsoDate(latest.pill_stop, regimen.endedAt);
     }
+  }
+
+  // Every input date is validated above before the suppression short-circuit,
+  // so an active pill never hides a malformed date.
+  if (pillActive) {
+    const suppressed: AmenorrheaState = {
+      today,
+      anchorType: null,
+      anchorDate: null,
+      daysWithoutNaturalBleed: null,
+      guardrailLevel: "none",
+      countSuppressedReason: "active_pill_regimen",
+    };
+    return suppressed;
   }
 
   // Walk candidates in tie-break priority; only a strictly later date replaces
@@ -93,6 +128,7 @@ export const computeAmenorrheaState: ComputeAmenorrheaState = ({ today, logs, re
     anchorDate,
     daysWithoutNaturalBleed,
     guardrailLevel: guardrailLevelFor(daysWithoutNaturalBleed),
+    countSuppressedReason: null,
   };
   return state;
 };

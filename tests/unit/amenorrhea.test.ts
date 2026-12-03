@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildScenario, mulberry32, SCENARIO_NAMES } from "@/db/scenarios";
-import { computeAmenorrheaState, guardrailLevelFor } from "@/lib/domain/amenorrhea";
+import { computeAmenorrheaState, guardrailLevelFor, isActivePillRegimen } from "@/lib/domain/amenorrhea";
 import { addDays } from "@/lib/domain/dates";
 import {
   AmenorrheaStateSchema,
@@ -26,6 +26,16 @@ const regimen = (startedAt: IsoDate, endedAt: IsoDate | null, isBaselinePillStop
 });
 /** A baseline pill-stop regimen that ended on `endedAt` (started long before). */
 const pillStop = (endedAt: IsoDate | null): RegimenIn => regimen("2025-01-01", endedAt, true);
+
+/** The full state while a baseline pill regimen is still active on TODAY (SPEC §4.1, Option A). */
+const SUPPRESSED: AmenorrheaState = {
+  today: TODAY,
+  anchorType: null,
+  anchorDate: null,
+  daysWithoutNaturalBleed: null,
+  guardrailLevel: "none",
+  countSuppressedReason: "active_pill_regimen",
+};
 
 /** Runs the engine and asserts the output always satisfies the locked schema. */
 function run(logs: LogIn[], regimens: RegimenIn[] = [], today: IsoDate = TODAY): AmenorrheaState {
@@ -88,13 +98,14 @@ describe("computeAmenorrheaState: day numbering and guardrail boundaries", () =>
     [89, "soft_info"],
     [90, "obgyn_check_nudge"],
     [92, "obgyn_check_nudge"],
-  ] as const)("natural_period %s days ago → Day %s, %s", (days, level) => {
+  ] as const)("natural_period %s days ago → %s", (days, level) => {
     expect(run([log(ago(days), "natural_period")])).toEqual({
       today: TODAY,
       anchorType: "natural_period",
       anchorDate: ago(days),
       daysWithoutNaturalBleed: days,
       guardrailLevel: level,
+      countSuppressedReason: null,
     });
   });
 
@@ -105,15 +116,17 @@ describe("computeAmenorrheaState: day numbering and guardrail boundaries", () =>
   });
 
   it("applies the same boundaries to pill_stop, withdrawal_bleed and tracking_start anchors", () => {
-    expect(run([], [pillStop(ago(74))])).toMatchObject({ daysWithoutNaturalBleed: 74, guardrailLevel: "none" });
-    expect(run([], [pillStop(ago(75))])).toMatchObject({ daysWithoutNaturalBleed: 75, guardrailLevel: "soft_info" });
+    expect(run([], [pillStop(ago(74))])).toMatchObject({ daysWithoutNaturalBleed: 74, guardrailLevel: "none", countSuppressedReason: null });
+    expect(run([], [pillStop(ago(75))])).toMatchObject({ daysWithoutNaturalBleed: 75, guardrailLevel: "soft_info", countSuppressedReason: null });
     expect(run([log(ago(89), "withdrawal_bleed")])).toMatchObject({
       daysWithoutNaturalBleed: 89,
       guardrailLevel: "soft_info",
+      countSuppressedReason: null,
     });
     expect(run([log(ago(90), "withdrawal_bleed")])).toMatchObject({
       daysWithoutNaturalBleed: 90,
       guardrailLevel: "obgyn_check_nudge",
+      countSuppressedReason: null,
     });
     expect(run([log(ago(90), "spotting")])).toEqual({
       today: TODAY,
@@ -121,6 +134,7 @@ describe("computeAmenorrheaState: day numbering and guardrail boundaries", () =>
       anchorDate: ago(90),
       daysWithoutNaturalBleed: 90,
       guardrailLevel: "obgyn_check_nudge",
+      countSuppressedReason: null,
     });
   });
 
@@ -129,10 +143,12 @@ describe("computeAmenorrheaState: day numbering and guardrail boundaries", () =>
     expect(run([log("2027-12-02", "natural_period")], [], "2028-03-01")).toMatchObject({
       daysWithoutNaturalBleed: 90,
       guardrailLevel: "obgyn_check_nudge",
+      countSuppressedReason: null,
     });
     expect(run([log("2026-12-02", "natural_period")], [], "2027-03-01")).toMatchObject({
       daysWithoutNaturalBleed: 89,
       guardrailLevel: "soft_info",
+      countSuppressedReason: null,
     });
     expect(run([], [pillStop("2028-02-29")], "2028-03-01")).toMatchObject({
       anchorDate: "2028-02-29",
@@ -164,6 +180,7 @@ describe("computeAmenorrheaState: most-recent rule", () => {
       anchorDate: ago(60),
       daysWithoutNaturalBleed: 60,
       guardrailLevel: "none",
+      countSuppressedReason: null,
     });
   });
 
@@ -177,7 +194,7 @@ describe("computeAmenorrheaState: most-recent rule", () => {
   it("pill_stop newer than both bleeds → pill_stop", () => {
     expect(
       run([log(ago(120), "natural_period"), log(ago(100), "withdrawal_bleed")], [pillStop(ago(95))]),
-    ).toMatchObject({ anchorType: "pill_stop", anchorDate: ago(95), daysWithoutNaturalBleed: 95, guardrailLevel: "obgyn_check_nudge" });
+    ).toMatchObject({ anchorType: "pill_stop", anchorDate: ago(95), daysWithoutNaturalBleed: 95, guardrailLevel: "obgyn_check_nudge", countSuppressedReason: null });
   });
 
   it("withdrawal_bleed newer than both others → withdrawal_bleed", () => {
@@ -231,6 +248,7 @@ describe("computeAmenorrheaState: same-date tie-breaks", () => {
         anchorDate: d,
         daysWithoutNaturalBleed: 40,
         guardrailLevel: "none",
+        countSuppressedReason: null,
       });
     }
   });
@@ -255,6 +273,7 @@ describe("computeAmenorrheaState: same-date tie-breaks", () => {
         anchorDate: d,
         daysWithoutNaturalBleed: 40,
         guardrailLevel: "none",
+        countSuppressedReason: null,
       });
     }
   });
@@ -285,16 +304,16 @@ describe("computeAmenorrheaState: future-dated entries are ignored", () => {
   });
 
   it("a pill stop that ends in the future is not a candidate", () => {
-    expect(run([log(ago(10), "natural_period")], [pillStop(tomorrow)])).toMatchObject({
+    // Starts and ends in the future: neither active nor a pill_stop candidate.
+    expect(run([log(ago(10), "natural_period")], [regimen(tomorrow, addDays(TODAY, 30), true)])).toMatchObject({
       anchorType: "natural_period",
       anchorDate: ago(10),
+      countSuppressedReason: null,
     });
-    // With no other candidate it falls back to tracking_start (its own start date).
-    expect(run([], [regimen(ago(400), tomorrow, true)])).toMatchObject({
-      anchorType: "tracking_start",
-      anchorDate: ago(400),
-      daysWithoutNaturalBleed: 400,
-    });
+    // Started in the past, ends in the future: the pill is still active, so the
+    // count is suppressed (Option A; before it was natural_period / tracking_start Day 400).
+    expect(run([log(ago(10), "natural_period")], [pillStop(tomorrow)])).toEqual(SUPPRESSED);
+    expect(run([], [regimen(ago(400), tomorrow, true)])).toEqual(SUPPRESSED);
   });
 
   it("future logs and regimen starts are ignored for tracking_start", () => {
@@ -320,6 +339,7 @@ describe("computeAmenorrheaState: future-dated entries are ignored", () => {
       anchorDate: null,
       daysWithoutNaturalBleed: null,
       guardrailLevel: "none",
+      countSuppressedReason: null,
     });
   });
 
@@ -333,11 +353,18 @@ describe("computeAmenorrheaState: future-dated entries are ignored", () => {
 });
 
 describe("computeAmenorrheaState: pill-stop regimen filters", () => {
-  it("ignores a pill-stop regimen with endedAt null", () => {
-    expect(run([log(ago(20))], [regimen(ago(300), null, true)])).toMatchObject({
+  it("never uses a pill-stop regimen with endedAt null as a pill_stop anchor", () => {
+    // Not started yet: not active, not a candidate → tracking_start from the log.
+    expect(run([log(ago(20))], [regimen(addDays(TODAY, 1), null, true)])).toEqual({
+      today: TODAY,
       anchorType: "tracking_start",
-      anchorDate: ago(300),
+      anchorDate: ago(20),
+      daysWithoutNaturalBleed: 20,
+      guardrailLevel: "none",
+      countSuppressedReason: null,
     });
+    // Started and still running: suppressed (Option A; before it was tracking_start Day 300).
+    expect(run([log(ago(20))], [regimen(ago(300), null, true)])).toEqual(SUPPRESSED);
   });
 
   it("ignores an ended regimen that is not the baseline pill stop", () => {
@@ -357,6 +384,7 @@ describe("computeAmenorrheaState: tracking_start fallback", () => {
       anchorDate: ago(45),
       daysWithoutNaturalBleed: 45,
       guardrailLevel: "none",
+      countSuppressedReason: null,
     });
   });
 
@@ -367,6 +395,7 @@ describe("computeAmenorrheaState: tracking_start fallback", () => {
       anchorDate: ago(80),
       daysWithoutNaturalBleed: 80,
       guardrailLevel: "soft_info",
+      countSuppressedReason: null,
     });
   });
 
@@ -378,6 +407,129 @@ describe("computeAmenorrheaState: tracking_start fallback", () => {
   });
 });
 
+describe("isActivePillRegimen", () => {
+  it.each([
+    ["started earlier, endedAt null", regimen(ago(400), null, true), true],
+    ["starts today, endedAt null", regimen(TODAY, null, true), true],
+    ["ends tomorrow", regimen(ago(400), addDays(TODAY, 1), true), true],
+    ["ends today (stopped today)", regimen(ago(400), TODAY, true), false],
+    ["ended yesterday", regimen(ago(400), ago(1), true), false],
+    ["starts tomorrow", regimen(addDays(TODAY, 1), null, true), false],
+    ["not the baseline pill", regimen(ago(400), null, false), false],
+  ] as const)("%s → %s", (_name, r, active) => {
+    expect(isActivePillRegimen(r, TODAY)).toBe(active);
+  });
+});
+
+describe("computeAmenorrheaState: active pill regimen suppresses the count (checked first)", () => {
+  const tomorrow = addDays(TODAY, 1);
+  const activePill = regimen(ago(400), null, true);
+
+  it("an active pill (endedAt null) suppresses the count on its own", () => {
+    expect(run([], [activePill])).toEqual(SUPPRESSED);
+  });
+
+  it("suppression overrides natural_period / withdrawal_bleed logs, even ones dated today", () => {
+    expect(run([log(ago(10), "natural_period"), log(ago(5), "withdrawal_bleed")], [activePill])).toEqual(SUPPRESSED);
+    expect(run([log(TODAY, "natural_period")], [activePill])).toEqual(SUPPRESSED);
+  });
+
+  it("suppression overrides an older ended pill-stop regimen (two pill regimens, either order)", () => {
+    const oldStop = regimen(ago(900), ago(500), true);
+    expect(run([log(ago(30))], [oldStop, activePill])).toEqual(SUPPRESSED);
+    expect(run([log(ago(30))], [activePill, oldStop])).toEqual(SUPPRESSED);
+  });
+
+  it("suppression overrides 400 days of tracking", () => {
+    const logs = Array.from({ length: 401 }, (_, i) => log(ago(i), i % 7 === 0 ? "spotting" : "none"));
+    expect(run(logs, [activePill, regimen(ago(400), null)])).toEqual(SUPPRESSED);
+  });
+
+  it("the reviewer's case: started 400 days ago, ends tomorrow → no Day 400, no nudge", () => {
+    const state = run([log(ago(400))], [regimen(ago(400), tomorrow, true)]);
+    expect(state).toEqual(SUPPRESSED);
+    expect(state.daysWithoutNaturalBleed).toBeNull();
+    expect(state.guardrailLevel).toBe("none");
+  });
+
+  it("endedAt tomorrow → suppressed", () => {
+    expect(run([log(ago(50), "natural_period")], [regimen(ago(200), tomorrow, true)])).toEqual(SUPPRESSED);
+  });
+
+  it("a pill that starts today is already active", () => {
+    expect(run([log(ago(50), "natural_period")], [regimen(TODAY, null, true)])).toEqual(SUPPRESSED);
+  });
+
+  it("endedAt today → pill_stop anchor at Day 0, not suppressed", () => {
+    expect(run([log(ago(50), "natural_period")], [regimen(ago(200), TODAY, true)])).toEqual({
+      today: TODAY,
+      anchorType: "pill_stop",
+      anchorDate: TODAY,
+      daysWithoutNaturalBleed: 0,
+      guardrailLevel: "none",
+      countSuppressedReason: null,
+    });
+  });
+
+  it("endedAt yesterday → pill_stop anchor at Day 1", () => {
+    expect(run([], [regimen(ago(200), ago(1), true)])).toEqual({
+      today: TODAY,
+      anchorType: "pill_stop",
+      anchorDate: ago(1),
+      daysWithoutNaturalBleed: 1,
+      guardrailLevel: "none",
+      countSuppressedReason: null,
+    });
+  });
+
+  it("a pill regimen starting tomorrow is not active", () => {
+    expect(run([log(ago(5))], [regimen(tomorrow, null, true)])).toEqual({
+      today: TODAY,
+      anchorType: "tracking_start",
+      anchorDate: ago(5),
+      daysWithoutNaturalBleed: 5,
+      guardrailLevel: "none",
+      countSuppressedReason: null,
+    });
+    expect(run([], [regimen(tomorrow, null, true)])).toEqual({
+      today: TODAY,
+      anchorType: null,
+      anchorDate: null,
+      daysWithoutNaturalBleed: null,
+      guardrailLevel: "none",
+      countSuppressedReason: null,
+    });
+  });
+
+  it("an active regimen that is not the baseline pill does not suppress", () => {
+    expect(run([log(ago(95), "natural_period")], [regimen(ago(400), null, false)])).toEqual({
+      today: TODAY,
+      anchorType: "natural_period",
+      anchorDate: ago(95),
+      daysWithoutNaturalBleed: 95,
+      guardrailLevel: "obgyn_check_nudge",
+      countSuppressedReason: null,
+    });
+  });
+
+  it("is input-order invariant", () => {
+    const logs = [log(ago(80), "natural_period"), log(ago(40), "withdrawal_bleed"), log(ago(3), "cramps")];
+    const regimens = [regimen(ago(900), ago(500), true), activePill, regimen(ago(50), null), regimen(tomorrow, null, true)];
+    for (let seed = 1; seed <= 15; seed++) {
+      expect(run(shuffled(logs, seed), shuffled(regimens, seed + 50))).toEqual(SUPPRESSED);
+    }
+  });
+
+  it("still validates every input date while suppressed", () => {
+    expect(() => computeAmenorrheaState({ today: TODAY, logs: [log("2026-9-05")], regimens: [activePill] })).toThrow(
+      RangeError,
+    );
+    expect(() =>
+      computeAmenorrheaState({ today: TODAY, logs: [], regimens: [activePill, regimen("2026-9-05", null)] }),
+    ).toThrow(RangeError);
+  });
+});
+
 describe("computeAmenorrheaState: no data", () => {
   it("returns null anchor fields and guardrail none", () => {
     expect(run([], [])).toEqual({
@@ -386,6 +538,7 @@ describe("computeAmenorrheaState: no data", () => {
       anchorDate: null,
       daysWithoutNaturalBleed: null,
       guardrailLevel: "none",
+      countSuppressedReason: null,
     });
   });
 
@@ -471,6 +624,7 @@ describe("computeAmenorrheaState: determinism", () => {
     anchorDate: ago(33),
     daysWithoutNaturalBleed: 33,
     guardrailLevel: "none",
+    countSuppressedReason: null,
   };
 
   it("does not depend on input array order", () => {
@@ -512,6 +666,7 @@ describe("computeAmenorrheaState: seed scenarios", () => {
       anchorDate: ago(EXPECTED[name].day),
       daysWithoutNaturalBleed: EXPECTED[name].day,
       guardrailLevel: EXPECTED[name].level,
+      countSuppressedReason: null,
     });
     expect(state.anchorDate).toBe(scenario.expectedAnchor.date);
     expect(state.daysWithoutNaturalBleed).toBe(scenario.expectedAnchor.day);

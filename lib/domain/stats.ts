@@ -3,7 +3,7 @@
  *
  * - Window = [dateFrom, dateTo] inclusive. Counts use in-window logs only;
  *   earlier logs only feed the anchor; logs after dateTo are ignored.
- * - Amenorrhea fields are evaluated as of dateTo.
+ * - Amenorrhea fields (including countSuppressedReason) are evaluated as of dateTo.
  * - Every input date (dateFrom, dateTo, each logDate including logs outside the
  *   window, each regimen startedAt/endedAt) must be a valid IsoDate in
  *   1900–2999; otherwise RangeError.
@@ -207,6 +207,7 @@ export const computeWindowStats: ComputeWindowStats = ({ dateFrom, dateTo, logs,
     anchorType: amenorrhea.anchorType,
     anchorDate: amenorrhea.anchorDate,
     guardrailLevel: amenorrhea.guardrailLevel,
+    countSuppressedReason: amenorrhea.countSuppressedReason,
     hanYakAdherence: { daysWithAnyDose, daysWithFullTwoDoses, totalPouchesLogged },
     energyDistribution: { low: countEnergy(1), steady: countEnergy(2), good: countEnergy(3) },
     cycleEvents: windowLogs.flatMap((log) =>

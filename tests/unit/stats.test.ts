@@ -230,6 +230,7 @@ const EXPECTED: WindowStats = {
   anchorType: "natural_period",
   anchorDate: "2026-02-20",
   guardrailLevel: "none",
+  countSuppressedReason: null,
   hanYakAdherence: { daysWithAnyDose: 3, daysWithFullTwoDoses: 2, totalPouchesLogged: 6 },
   energyDistribution: { low: 1, steady: 2, good: 2 },
   cycleEvents: [
@@ -497,6 +498,7 @@ describe("computeWindowStats: window bounds", () => {
       anchorType: "natural_period",
       anchorDate: "2025-12-01",
       guardrailLevel: "obgyn_check_nudge",
+      countSuppressedReason: null,
       hanYakAdherence: { daysWithAnyDose: 0, daysWithFullTwoDoses: 0, totalPouchesLogged: 0 },
       energyDistribution: { low: 0, steady: 0, good: 0 },
       cycleEvents: [],
@@ -519,6 +521,7 @@ describe("computeWindowStats: window bounds", () => {
       anchorType: null,
       anchorDate: null,
       guardrailLevel: "none",
+      countSuppressedReason: null,
     });
   });
 });
@@ -913,6 +916,88 @@ describe("computeWindowStats: activeRegimens & regimenChanges", () => {
 });
 
 /* ------------------------------------------------------------------ */
+/* Active pill regimen (SPEC §4.1, Option A)                           */
+/* ------------------------------------------------------------------ */
+
+describe("computeWindowStats: active pill regimen as of dateTo", () => {
+  // Pill taken 2025-01-01 … 2026-03-10 (stops on 03-10).
+  const pill = regimen({
+    type: "western_med",
+    label: "Oral Contraceptive",
+    startedAt: "2025-01-01",
+    endedAt: "2026-03-10",
+    isBaselinePillStop: true,
+  });
+  const logs = [
+    log("2026-02-10", { cycleSignal: "withdrawal_bleed" }),
+    log("2026-03-02", { cycleSignal: "natural_period", hanYakDoses: 2, energyLevel: 3 }),
+    log("2026-03-05", { hanYakDoses: 1, bodySignals: { cold_hands_feet: true } }),
+    log("2026-03-12", { energyLevel: 2 }),
+  ];
+  const PILL_SUMMARY = {
+    type: "western_med",
+    label: "Oral Contraceptive",
+    focusTags: [],
+    startedAt: "2025-01-01",
+    endedAt: "2026-03-10",
+    isBaselinePillStop: true,
+  } as const;
+
+  it("a window whose dateTo falls while the pill is active → null/none amenorrhea fields + reason", () => {
+    const stats = run({ dateFrom: FROM, dateTo: TO, logs, regimens: [pill] });
+    expect(stats).toMatchObject({
+      daysWithoutNaturalBleed: null,
+      anchorType: null,
+      anchorDate: null,
+      guardrailLevel: "none",
+      countSuppressedReason: "active_pill_regimen",
+    });
+    // Everything else is still counted normally.
+    expect(stats).toMatchObject({
+      daysLogged: 2,
+      hanYakAdherence: { daysWithAnyDose: 2, daysWithFullTwoDoses: 1, totalPouchesLogged: 3 },
+      energyDistribution: { low: 0, steady: 0, good: 1 },
+      cycleEvents: [{ date: "2026-03-02", signal: "natural_period" }],
+      activeRegimens: [PILL_SUMMARY],
+      regimenChanges: [],
+    });
+  });
+
+  it("is order-invariant while suppressed", () => {
+    const others = [pill, regimen({ label: "Old pill", type: "western_med", startedAt: "2020-01-01", endedAt: "2021-01-01", isBaselinePillStop: true })];
+    const baseline = JSON.stringify(run({ dateFrom: FROM, dateTo: TO, logs, regimens: others }));
+    for (let seed = 1; seed <= 10; seed++) {
+      const stats = run({ dateFrom: FROM, dateTo: TO, logs: shuffled(logs, seed), regimens: shuffled(others, seed) });
+      expect(JSON.stringify(stats)).toBe(baseline);
+      expect(stats.countSuppressedReason).toBe("active_pill_regimen");
+    }
+  });
+
+  it("a window ending on the stop day → pill_stop at Day 0, reason null", () => {
+    expect(run({ dateFrom: "2026-03-04", dateTo: "2026-03-10", logs, regimens: [pill] })).toMatchObject({
+      daysWithoutNaturalBleed: 0,
+      anchorType: "pill_stop",
+      anchorDate: "2026-03-10",
+      guardrailLevel: "none",
+      countSuppressedReason: null,
+    });
+  });
+
+  it("a window ending after the stop → normal values, reason null", () => {
+    const stats = run({ dateFrom: "2026-03-08", dateTo: "2026-03-14", logs, regimens: [pill] });
+    expect(stats).toMatchObject({
+      daysLogged: 1,
+      daysWithoutNaturalBleed: 4,
+      anchorType: "pill_stop",
+      anchorDate: "2026-03-10",
+      guardrailLevel: "none",
+      countSuppressedReason: null,
+      regimenChanges: [{ date: "2026-03-10", kind: "ended", regimen: PILL_SUMMARY }],
+    });
+  });
+});
+
+/* ------------------------------------------------------------------ */
 /* Seed scenarios                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -934,6 +1019,7 @@ describe("computeWindowStats: seed scenarios", () => {
       anchorType: "pill_stop",
       anchorDate: s.expectedAnchor.date,
       daysWithoutNaturalBleed: EXPECTED_DAY[name] - 1,
+      countSuppressedReason: null,
     });
     expect(stats.hanYakAdherence.totalPouchesLogged).toBe(inWindow.reduce((sum, l) => sum + (l.hanYakDoses ?? 0), 0));
     expect(stats.activeRegimens.map((r) => r.label)).toContain("한약 Batch #2");

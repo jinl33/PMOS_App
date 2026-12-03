@@ -132,6 +132,8 @@ Fallback (only if none of the three candidates exist): tracking_start = earliest
 
 AmenorrheaState always preserves anchorType and anchorDate so the OB/GYN brief can state exactly which event the count starts from.
 
+Active pill regimen (checked first; overrides the anchor rule): while any regimen with is_baseline_pill_stop = TRUE is still active on today (started_at <= today and ended_at is null or after today), the count is suppressed: anchorType, anchorDate and daysWithoutNaturalBleed are null, guardrailLevel is 'none', and countSuppressedReason is 'active_pill_regimen'. A pill regimen with ended_at = today is not active; it becomes the pill_stop anchor at Day 0. This prevents a "Day 400" count and the OB/GYN banner while the user is still taking the pill.
+
 Day numbering: daysWithoutNaturalBleed = today − anchorDate in whole calendar days (the anchor day itself is Day 0). The Home header, the guardrail banner, and every brief show this same number. "today" is the client-provided date for UI requests, or the current date in APP_TIMEZONE for server-side defaults (e.g., /api/logs/quick).
 
 Deterministic Clinical Guardrail Levels:
@@ -299,7 +301,7 @@ Core Screens (4 Routes)
 
 / (Today — One-Screen 10-Second Check-In):
 
-Calm Header: Day 42 · 한약 Batch #1 (computed deterministically) + date switcher (< Yesterday | Today >).
+Calm Header: Day 42 · 한약 Batch #1 (computed deterministically) + date switcher (< Yesterday | Today >). When daysWithoutNaturalBleed is null (no data yet, or countSuppressedReason = 'active_pill_regimen'), the header shows only the active regimen label (e.g., "한약 Batch #1" or the pill regimen's label), with no "Day" text, placeholder dash, or empty separator.
 
 Conditional Guardrail Banner: Shown only when guardrailLevel === 'obgyn_check_nudge' (Day 90+); calm terracotta tint, dismissible for 7 days.
 
@@ -508,3 +510,5 @@ Commit discipline: Keep changes cleanly separated by Milestone (1 through 4) and
 - WindowStats exposes per-logged-day `rateDelta` for constitutional trends; briefs describe trends with it, not raw count deltas.
 - /api/parse-note sends a sanitized "today so far" summary (at minimum han_yak_doses and the existing raw_note) built from the stored row, as classification context only.
 - 한약 from notes (Option A, owner-approved): the LLM returns han_yak_count (integer >= 0) + han_yak_scope ("day_total" | "additional" | null); TypeScript computes day_total → clamp(n, 0, 3), additional → Math.min(3, (stored ?? 0) + n); mismatched or invalid pairs are a no-op that keeps stored while other parsed fields still apply.
+- Active pill regimen (Option A, owner-approved): while an is_baseline_pill_stop regimen is active on today (ended_at null or after today), daysWithoutNaturalBleed = null, guardrailLevel = 'none', countSuppressedReason = 'active_pill_regimen'. The Home header then shows only the active regimen label.
+- Same-day ordering of two different one-day regimens in regimenChanges: grouped per regimen (its started before its ended); owner accepted as is.

@@ -73,6 +73,7 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - On any LLM error or timeout in `/api/parse-note`, still persist `raw_note` and return the calm fallback ("Note saved — tap tags manually if you'd like").
 - No diagnosis, no ovulation/bleed date prediction, no dosage advice in prompts or outputs.
 - Every `lib/ai/sanitize.ts` call takes a ScrubContext from `buildScrubContext(allUserRegimens)`; never pass `{}` in production code.
+- M3: add compile-time branded types in `lib/ai/sanitize.ts` (e.g., `SanitizedText`, `SanitizedLlmPayload`) produced only by sanitize functions; `lib/ai/provider.ts` accepts only those types, so raw strings cannot reach a provider.
 - Prompt payload keys must not use forbidden names (`notes`, `id`, `userId`, `clinicName`, …); use e.g. `noteSnippets`.
 - `assertNoPii` runs on the exact payload right before every provider call. A `PiiLeakError` is handled like an LLM failure: still persist `raw_note`, return the calm fallback, log only the categories.
 - `/api/parse-note` sends a sanitized "today so far" summary from the stored row (at minimum `han_yak_doses` and the prior `raw_note`). `han_yak_doses` from the LLM is the updated DAILY TOTAL. The mock provider must honor this, so a contract test proves stored 1 + "저녁 한약도 먹음" → 2.
@@ -83,6 +84,7 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - Terracotta `#C78A5B` is the only warning tint. Palette: bg `#FAF9F6`, card `#FFFFFF` / border `#E8E4DC`, primary `#557163`, text `#242826` / `#68706C`.
 - Tap targets ≥ 48px. Bottom nav: Today, Timeline, Briefs, Settings.
 - WindowStats empty first half (1-day window) is encoded as `{ dateFrom: D, dateTo: D−1, totalDays: 0 }`; never render it as a date span.
+- M4 Home header: when `daysWithoutNaturalBleed` is null (no data, or `countSuppressedReason === "active_pill_regimen"`), render only `headerRegimenLabel` — no "Day", no dash, no dangling "·".
 - Pages/layouts that read the DB re-check the session themselves (shared `requirePageUser()` helper that redirects to /login); never rely on proxy alone.
 - Post-login redirects use `safeNextPath()` from `lib/auth/redirect.ts` only.
 - M4: production session cookie becomes `__Host-pmos_session` (Secure, Path=/, no Domain); verify the E2E browser keeps it on http://localhost.
