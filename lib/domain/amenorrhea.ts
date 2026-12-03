@@ -7,8 +7,12 @@
  * - Fallback only when no candidate exists: tracking_start = earliest regimen
  *   startedAt or log date (<= today).
  * - daysWithoutNaturalBleed = today − anchorDate (anchor day = Day 0).
+ * - Every input date (today, each logDate, each regimen startedAt/endedAt) must
+ *   be a valid IsoDate in 1900–2999, future-dated ones included; otherwise
+ *   RangeError. A malformed date would otherwise sort wrongly as a string.
  */
 import { assertIsoDate, diffDays, maxIsoDate, minIsoDate } from "./dates";
+import { assertRegimenDates } from "./regimens";
 import {
   ANCHOR_TIE_BREAK_ORDER,
   GUARDRAIL_OBGYN_DAYS,
@@ -49,6 +53,7 @@ export const computeAmenorrheaState: ComputeAmenorrheaState = ({ today, logs, re
   let earliestRecord: IsoDate | null = null;
 
   for (const log of logs) {
+    assertIsoDate(log.logDate);
     if (log.logDate > today) continue;
     earliestRecord = minIsoDate(earliestRecord, log.logDate);
     if (log.cycleSignal === "natural_period" || log.cycleSignal === "withdrawal_bleed") {
@@ -57,6 +62,7 @@ export const computeAmenorrheaState: ComputeAmenorrheaState = ({ today, logs, re
   }
 
   for (const regimen of regimens) {
+    assertRegimenDates(regimen);
     if (regimen.startedAt <= today) earliestRecord = minIsoDate(earliestRecord, regimen.startedAt);
     if (regimen.isBaselinePillStop && regimen.endedAt !== null && regimen.endedAt <= today) {
       latest.pill_stop = maxIsoDate(latest.pill_stop, regimen.endedAt);

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildScenario, mulberry32, SCENARIO_NAMES } from "@/db/scenarios";
-import { addDays, diffDays } from "@/lib/domain/dates";
+import { addDays } from "@/lib/domain/dates";
 import { round2 } from "@/lib/domain/numbers";
 import { computeWindowStats } from "@/lib/domain/stats";
 import {
@@ -280,8 +280,9 @@ const EXPECTED: WindowStats = {
   ],
   activeRegimens: [SUMMARY.batch1, SUMMARY.inositol, SUMMARY.vitaminD, SUMMARY.batch2],
   regimenChanges: [
-    { date: "2026-03-01", kind: "ended", regimen: SUMMARY.vitaminD },
+    // One-day regimen (starts and ends 03-01): its own "started" precedes its "ended".
     { date: "2026-03-01", kind: "started", regimen: SUMMARY.vitaminD },
+    { date: "2026-03-01", kind: "ended", regimen: SUMMARY.vitaminD },
     { date: "2026-03-03", kind: "ended", regimen: SUMMARY.batch1 },
     { date: "2026-03-04", kind: "started", regimen: SUMMARY.batch2 },
   ],
@@ -346,6 +347,56 @@ describe("computeWindowStats: window bounds", () => {
     expect(() => computeWindowStats({ dateFrom: "2026-03-01", dateTo: "nope", logs: [], regimens: [] })).toThrow(RangeError);
   });
 
+  it("throws RangeError for a window outside 1900-01-01 … 2999-12-31", () => {
+    for (const [dateFrom, dateTo] of [
+      ["3000-01-01", "3000-01-07"],
+      ["2999-12-25", "3000-01-01"],
+      ["1899-12-25", "1900-01-01"],
+      ["1800-06-01", "1800-06-07"],
+    ]) {
+      expect(() => computeWindowStats({ dateFrom, dateTo, logs: [], regimens: [] })).toThrow(RangeError);
+    }
+  });
+
+  it("accepts the 1900-01-01 lower bound; a 1-day window's empty first half ends on 1899-12-31", () => {
+    const stats = run({ dateFrom: "1900-01-01", dateTo: "1900-01-01", logs: [log("1900-01-01")], regimens: [] });
+    expect(stats.constitutionalTrends.firstHalf).toEqual({
+      ...ZERO_MARKERS,
+      dateFrom: "1900-01-01",
+      dateTo: "1899-12-31",
+      totalDays: 0,
+      daysLogged: 0,
+    });
+    expect(stats).toMatchObject({ anchorType: "tracking_start", anchorDate: "1900-01-01", daysWithoutNaturalBleed: 0 });
+    expect(run({ dateFrom: "2999-12-25", dateTo: "2999-12-31", logs: [], regimens: [] }).totalDaysInWindow).toBe(7);
+  });
+
+  it("throws RangeError for a malformed or out-of-range logDate anywhere in the input, without echoing it", () => {
+    for (const bad of ["2026-9-05", "2026-02-30", "3000-01-01", "1899-12-31", ""]) {
+      for (const logs of [
+        [log(bad), log("2026-03-02")], // malformed date sorts before the window as a string
+        [log("2026-03-02"), log(bad, { cycleSignal: "natural_period" })],
+      ]) {
+        let error: unknown;
+        try {
+          computeWindowStats({ dateFrom: FROM, dateTo: TO, logs, regimens: [] });
+        } catch (err) {
+          error = err;
+        }
+        expect(error).toBeInstanceOf(RangeError);
+        if (bad !== "") expect((error as Error).message).not.toContain(bad);
+      }
+    }
+  });
+
+  it("throws RangeError for a malformed or out-of-range regimen date", () => {
+    for (const bad of [{ startedAt: "2026-9-05" }, { startedAt: "1899-01-01" }, { endedAt: "2026-3-1" }, { endedAt: "3001-01-01" }]) {
+      expect(() =>
+        computeWindowStats({ dateFrom: FROM, dateTo: TO, logs: [], regimens: [regimen({ startedAt: "2026-02-01", ...bad })] }),
+      ).toThrow(RangeError);
+    }
+  });
+
   it("throws on a duplicate logDate, wherever it falls", () => {
     for (const date of ["2026-02-01", "2026-03-04", "2026-03-09"]) {
       const logs = [log("2026-03-02"), log(date, { energyLevel: 1 }), log(date, { energyLevel: 3 })];
@@ -355,19 +406,31 @@ describe("computeWindowStats: window bounds", () => {
     }
   });
 
-  it.each([1, 2, 3, 4, 5, 6, 7, 30, 31, 60, 90, 366])("splits a %s-day window into floor(n/2) + rest", (n) => {
-    const dateTo = addDays(FROM, n - 1);
-    const stats = run({ dateFrom: FROM, dateTo, logs: [], regimens: [] });
-    const { firstHalf, secondHalf } = stats.constitutionalTrends;
-    expect(stats.totalDaysInWindow).toBe(n);
-    expect(firstHalf.totalDays).toBe(Math.floor(n / 2));
-    expect(secondHalf.totalDays).toBe(n - Math.floor(n / 2));
-    expect(firstHalf.dateFrom).toBe(FROM);
-    expect(diffDays(firstHalf.dateTo, firstHalf.dateFrom) + 1).toBe(firstHalf.totalDays);
-    expect(secondHalf.dateFrom).toBe(addDays(firstHalf.dateTo, 1));
-    expect(secondHalf.dateTo).toBe(dateTo);
-    expect(diffDays(secondHalf.dateTo, secondHalf.dateFrom) + 1).toBe(secondHalf.totalDays);
-  });
+  // Hand-written table (dateFrom 2026-03-01): n, dateTo, first-half days, first-half dateTo,
+  // second-half days, second-half dateFrom.
+  it.each([
+    [1, "2026-03-01", 0, "2026-02-28", 1, "2026-03-01"],
+    [2, "2026-03-02", 1, "2026-03-01", 1, "2026-03-02"],
+    [3, "2026-03-03", 1, "2026-03-01", 2, "2026-03-02"],
+    [4, "2026-03-04", 2, "2026-03-02", 2, "2026-03-03"],
+    [5, "2026-03-05", 2, "2026-03-02", 3, "2026-03-03"],
+    [6, "2026-03-06", 3, "2026-03-03", 3, "2026-03-04"],
+    [7, "2026-03-07", 3, "2026-03-03", 4, "2026-03-04"],
+    [30, "2026-03-30", 15, "2026-03-15", 15, "2026-03-16"],
+    [31, "2026-03-31", 15, "2026-03-15", 16, "2026-03-16"],
+    [60, "2026-04-29", 30, "2026-03-30", 30, "2026-03-31"],
+    [90, "2026-05-29", 45, "2026-04-14", 45, "2026-04-15"],
+    [366, "2027-03-01", 183, "2026-08-30", 183, "2026-08-31"],
+  ] as const)(
+    "splits a %s-day window ending %s into %s days (to %s) + %s days (from %s)",
+    (n, dateTo, firstDays, firstTo, secondDays, secondFrom) => {
+      const stats = run({ dateFrom: FROM, dateTo, logs: [], regimens: [] });
+      const { firstHalf, secondHalf } = stats.constitutionalTrends;
+      expect(stats.totalDaysInWindow).toBe(n);
+      expect(firstHalf).toMatchObject({ dateFrom: FROM, dateTo: firstTo, totalDays: firstDays });
+      expect(secondHalf).toMatchObject({ dateFrom: secondFrom, dateTo, totalDays: secondDays });
+    },
+  );
 
   it("even window: 6 days split 3 / 3", () => {
     const logs = [
@@ -787,6 +850,51 @@ describe("computeWindowStats: activeRegimens & regimenChanges", () => {
       "2026-03-03 started Same acupuncture",
       "2026-03-03 started Same supplement",
     ]);
+  });
+
+  it("same date, different regimens: Batch #1 ends before Batch #2 starts", () => {
+    const s = stats([
+      regimen({ type: "han_yak", label: "한약 Batch #2", startedAt: "2026-03-04" }),
+      regimen({ type: "han_yak", label: "한약 Batch #1", startedAt: "2026-02-01", endedAt: "2026-03-04" }),
+    ]);
+    expect(changes(s)).toEqual(["2026-03-04 ended 한약 Batch #1", "2026-03-04 started 한약 Batch #2"]);
+  });
+
+  it("a one-day regimen reads 'started' then 'ended', between other regimens' ends and starts", () => {
+    const regimens = [
+      regimen({ label: "Z starts", startedAt: "2026-03-04" }),
+      regimen({ label: "One day", startedAt: "2026-03-04", endedAt: "2026-03-04" }),
+      regimen({ label: "A ends", startedAt: "2026-02-01", endedAt: "2026-03-04" }),
+    ];
+    const expected = [
+      "2026-03-04 ended A ends",
+      "2026-03-04 started One day",
+      "2026-03-04 ended One day",
+      "2026-03-04 started Z starts",
+    ];
+    for (let seed = 1; seed <= 10; seed++) expect(changes(stats(shuffled(regimens, seed)))).toEqual(expected);
+  });
+
+  it("one-day regimens: all 'started' events of one identity (type + label + dates) precede its 'ended' events", () => {
+    const regimens = [
+      regimen({ label: "Vit", startedAt: "2026-03-02", endedAt: "2026-03-02", focusTags: ["b"] }),
+      regimen({ label: "Vit", startedAt: "2026-03-02", endedAt: "2026-03-02", focusTags: ["a"] }),
+      regimen({ label: "Vit", type: "acupuncture", startedAt: "2026-03-02", endedAt: "2026-03-02" }),
+      regimen({ label: "Fish", startedAt: "2026-03-02", endedAt: "2026-03-02" }),
+    ];
+    const expected = [
+      "2026-03-02 started Fish supplement -",
+      "2026-03-02 ended Fish supplement -",
+      "2026-03-02 started Vit acupuncture -",
+      "2026-03-02 ended Vit acupuncture -",
+      "2026-03-02 started Vit supplement a",
+      "2026-03-02 started Vit supplement b",
+      "2026-03-02 ended Vit supplement a",
+      "2026-03-02 ended Vit supplement b",
+    ];
+    const render = (st: WindowStats) =>
+      st.regimenChanges.map((c) => `${c.date} ${c.kind} ${c.regimen.label} ${c.regimen.type} ${c.regimen.focusTags.join(",") || "-"}`);
+    for (let seed = 1; seed <= 10; seed++) expect(render(stats(shuffled(regimens, seed)))).toEqual(expected);
   });
 
   it("is order-invariant even when regimens differ only in non-sort fields", () => {

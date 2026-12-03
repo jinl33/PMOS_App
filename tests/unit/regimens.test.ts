@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { mulberry32 } from "@/db/scenarios";
 import { addDays } from "@/lib/domain/dates";
 import {
+  assertRegimenDates,
   compareRegimenSummary,
   compareText,
   isRegimenActiveOn,
@@ -247,5 +248,81 @@ describe("pickHeaderRegimenLabel", () => {
 
   it("rejects an invalid date", () => {
     expect(() => pickHeaderRegimenLabel([], "2026-02-30")).toThrow(RangeError);
+    expect(() => pickHeaderRegimenLabel([], "3000-01-01")).toThrow(RangeError);
+    expect(() => pickHeaderRegimenLabel([], "1800-06-01")).toThrow(RangeError);
+  });
+
+  it("compares createdAt by instant, not by string", () => {
+    // "…T10:00:00+09:00" is 01:00Z: string-wise larger, but the earlier instant.
+    const plusNine = regimen({ label: "plus nine (01:00Z)", createdAt: "2026-11-01T10:00:00+09:00" });
+    const zulu = regimen({ label: "zulu (02:00Z)", createdAt: "2026-11-01T02:00:00.000Z" });
+    expect(pickHeaderRegimenLabel([plusNine, zulu], TODAY)).toBe("zulu (02:00Z)");
+    expect(pickHeaderRegimenLabel([zulu, plusNine], TODAY)).toBe("zulu (02:00Z)");
+  });
+
+  it("treats equal instants with different spellings as a tie (falls through to label)", () => {
+    const a = regimen({ label: "B", createdAt: "2026-11-01T11:00:00+09:00" });
+    const b = regimen({ label: "A", createdAt: "2026-11-01T02:00:00.000Z" });
+    expect(pickHeaderRegimenLabel([a, b], TODAY)).toBe("A");
+    expect(pickHeaderRegimenLabel([b, a], TODAY)).toBe("A");
+  });
+
+  it.each([
+    ["unparsable", "not a timestamp"],
+    ["zone suffix but unparsable", "garbageZ"],
+    ["impossible date", "2026-13-45T00:00:00Z"],
+    ["no zone (would parse as host-local time)", "2026-11-01T10:00:00"],
+    ["empty", ""],
+  ])("throws RangeError for a %s createdAt, even on an inactive regimen", (_name, createdAt) => {
+    const good = regimen({ label: "good", startedAt: ago(3) });
+    const bad = { ...regimen({ label: "bad", startedAt: ago(400), endedAt: ago(300) }), createdAt };
+    let error: unknown;
+    try {
+      pickHeaderRegimenLabel([good, bad], TODAY);
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(RangeError);
+    if (createdAt !== "") expect((error as Error).message).not.toContain(createdAt);
+  });
+
+  it("accepts the explicit-offset spellings Postgres and toISOString produce", () => {
+    for (const createdAt of [
+      "2026-11-01T02:00:00.000Z",
+      "2026-11-01T02:00:00.000z",
+      "2026-11-01T11:00:00+09:00",
+      "2026-11-01T11:00:00+0900",
+      "2026-11-01 11:00:00+09",
+      "2026-10-31T21:00:00-05:00",
+    ]) {
+      expect(pickHeaderRegimenLabel([regimen({ label: "ok", createdAt })], TODAY)).toBe("ok");
+    }
+  });
+
+  it("throws RangeError for a malformed or out-of-range startedAt / endedAt on any regimen", () => {
+    const good = regimen({ label: "good", startedAt: ago(3) });
+    for (const patch of [
+      { startedAt: "2026-9-05" },
+      { startedAt: "1899-12-31" },
+      { startedAt: "3000-01-01" },
+      { endedAt: "2026-11-3" },
+      { endedAt: "3000-01-01" },
+    ]) {
+      const bad = { ...regimen({ label: "bad", startedAt: ago(400), endedAt: ago(300) }), ...patch };
+      expect(() => pickHeaderRegimenLabel([good, bad], TODAY)).toThrow(RangeError);
+    }
+  });
+});
+
+describe("assertRegimenDates", () => {
+  it("accepts valid dates and a null endedAt", () => {
+    expect(() => assertRegimenDates({ startedAt: "2026-01-01", endedAt: null })).not.toThrow();
+    expect(() => assertRegimenDates({ startedAt: "1900-01-01", endedAt: "2999-12-31" })).not.toThrow();
+  });
+
+  it("rejects malformed or out-of-range dates", () => {
+    expect(() => assertRegimenDates({ startedAt: "2026-9-05", endedAt: null })).toThrow(RangeError);
+    expect(() => assertRegimenDates({ startedAt: "2026-01-01", endedAt: "2026-02-30" })).toThrow(RangeError);
+    expect(() => assertRegimenDates({ startedAt: "2026-01-01", endedAt: "3000-01-01" })).toThrow(RangeError);
   });
 });

@@ -6,18 +6,54 @@ type Stored = number | null | undefined;
 type Scope = Parameters<typeof resolveHanYakDoses>[2];
 
 const STORED: readonly Stored[] = [null, undefined, 0, 1, 2, 3];
-const COUNTS = [0, 1, 2, 3, 5] as const;
+/** Column order of every TABLE row. */
+const COUNTS = [null, 0, 1, 2, 3, 5] as const;
 
-/** Expected value per stored row for counts [0, 1, 2, 3, 5] (hand-written, not computed). */
-const ADDITIONAL: ReadonlyArray<[Stored, readonly number[]]> = [
-  [null, [0, 1, 2, 3, 3]],
-  [undefined, [0, 1, 2, 3, 3]],
-  [0, [0, 1, 2, 3, 3]],
-  [1, [1, 2, 3, 3, 3]],
-  [2, [2, 3, 3, 3, 3]],
-  [3, [3, 3, 3, 3, 3]],
-];
-const DAY_TOTAL: readonly number[] = [0, 1, 2, 3, 3];
+/**
+ * Hand-written expected results (not computed from the resolver's formula).
+ * Rows follow STORED, columns follow COUNTS. Each cell is the value ("N" = null)
+ * followed by "+" when `changed` is true or "=" when it is false.
+ */
+const TABLE: Record<"day_total" | "additional" | "null", ReadonlyArray<readonly string[]>> = {
+  additional: [
+    // count: null   0     1     2     3     5
+    ["N=", "0+", "1+", "2+", "3+", "3+"], // stored null
+    ["N=", "0+", "1+", "2+", "3+", "3+"], // stored undefined
+    ["0=", "0=", "1+", "2+", "3+", "3+"], // stored 0
+    ["1=", "1=", "2+", "3+", "3+", "3+"], // stored 1
+    ["2=", "2=", "3+", "3+", "3+", "3+"], // stored 2
+    ["3=", "3=", "3=", "3=", "3=", "3="], // stored 3
+  ],
+  day_total: [
+    // count: null   0     1     2     3     5
+    ["N=", "0+", "1+", "2+", "3+", "3+"], // stored null
+    ["N=", "0+", "1+", "2+", "3+", "3+"], // stored undefined
+    ["0=", "0=", "1+", "2+", "3+", "3+"], // stored 0
+    ["1=", "0+", "1=", "2+", "3+", "3+"], // stored 1
+    ["2=", "0+", "1+", "2=", "3+", "3+"], // stored 2
+    ["3=", "0+", "1+", "2+", "3=", "3="], // stored 3
+  ],
+  null: [
+    // count: null   0     1     2     3     5
+    ["N=", "N=", "N=", "N=", "N=", "N="], // stored null
+    ["N=", "N=", "N=", "N=", "N=", "N="], // stored undefined
+    ["0=", "0=", "0=", "0=", "0=", "0="], // stored 0
+    ["1=", "1=", "1=", "1=", "1=", "1="], // stored 1
+    ["2=", "2=", "2=", "2=", "2=", "2="], // stored 2
+    ["3=", "3=", "3=", "3=", "3=", "3="], // stored 3
+  ],
+};
+
+/** Decodes a TABLE cell (notation only; no resolver logic). */
+function cell(code: string): { value: number | null; changed: boolean } {
+  return { value: code[0] === "N" ? null : Number(code[0]), changed: code[1] === "+" };
+}
+
+const TABLE_CASES = (["day_total", "additional", "null"] as const).flatMap((scopeKey) =>
+  STORED.flatMap((stored, row) =>
+    COUNTS.map((count, col) => ({ scopeKey, stored, count, expected: TABLE[scopeKey][row][col] })),
+  ),
+);
 
 describe("resolveHanYakDoses: SPEC §5.1 examples", () => {
   it("stored 1 + additional 1 → 2", () => {
@@ -38,53 +74,28 @@ describe("resolveHanYakDoses: SPEC §5.1 examples", () => {
   });
 });
 
-describe("resolveHanYakDoses: full table", () => {
-  describe.each(ADDITIONAL)("additional, stored %s", (stored, expectedValues) => {
-    it.each(COUNTS.map((count, i) => [count, expectedValues[i]] as const))("count %s → %s", (count, value) => {
-      expect(resolveHanYakDoses(stored, count, "additional")).toEqual({ value, changed: value !== (stored ?? null) });
-    });
+describe("resolveHanYakDoses: full stored × scope × count table", () => {
+  it("has 6 stored × 3 scope × 6 count hand-written cells", () => {
+    expect(TABLE_CASES).toHaveLength(6 * 3 * 6);
   });
 
-  describe.each(STORED)("day_total, stored %s", (stored) => {
-    it.each(COUNTS.map((count, i) => [count, DAY_TOTAL[i]] as const))("count %s → %s", (count, value) => {
-      expect(resolveHanYakDoses(stored, count, "day_total")).toEqual({ value, changed: value !== (stored ?? null) });
-    });
-  });
-
-  describe.each(STORED)("scope null/undefined, stored %s → no-op", (stored) => {
-    it.each([null, 0, 1, 2, 3, 5])("count %s", (count) => {
-      const noop = { value: stored ?? null, changed: false };
-      expect(resolveHanYakDoses(stored, count, null)).toEqual(noop);
-      expect(resolveHanYakDoses(stored, count, undefined)).toEqual(noop);
-    });
-  });
-
-  describe.each(STORED)("count null/undefined, stored %s → no-op", (stored) => {
-    it.each(["day_total", "additional", null] as const)("scope %s", (scope) => {
-      const noop = { value: stored ?? null, changed: false };
-      expect(resolveHanYakDoses(stored, null, scope)).toEqual(noop);
-      expect(resolveHanYakDoses(stored, undefined, scope)).toEqual(noop);
-    });
-  });
-
-  it("covers every stored × scope × count combination with a value in 0..MAX or the stored value", () => {
-    let combos = 0;
-    for (const stored of STORED) {
-      for (const scope of ["day_total", "additional", null] as const) {
-        for (const count of [null, ...COUNTS]) {
-          const { value, changed } = resolveHanYakDoses(stored, count, scope);
-          combos += 1;
-          if (value !== null) {
-            expect(Number.isInteger(value)).toBe(true);
-            expect(value).toBeGreaterThanOrEqual(0);
-            expect(value).toBeLessThanOrEqual(HAN_YAK_MAX_DOSES);
-          }
-          expect(changed).toBe(value !== (stored ?? null));
-        }
+  it.each(TABLE_CASES)(
+    "scope $scopeKey, stored $stored, count $count → $expected",
+    ({ scopeKey, stored, count, expected }) => {
+      const scope = scopeKey === "null" ? null : scopeKey;
+      const result = resolveHanYakDoses(stored, count, scope);
+      expect(result).toEqual(cell(expected));
+      // undefined behaves exactly like null, for count and for scope.
+      if (count === null) expect(resolveHanYakDoses(stored, undefined, scope)).toEqual(cell(expected));
+      if (scope === null) expect(resolveHanYakDoses(stored, count, undefined)).toEqual(cell(expected));
+      // Every resolved value is null or an integer in 0..HAN_YAK_MAX_DOSES.
+      if (result.value !== null) {
+        expect(Number.isInteger(result.value)).toBe(true);
+        expect(result.value).toBeGreaterThanOrEqual(0);
+        expect(result.value).toBeLessThanOrEqual(HAN_YAK_MAX_DOSES);
       }
-    }
-    expect(combos).toBe(6 * 3 * 6);
-  });
+    },
+  );
 });
 
 describe("resolveHanYakDoses: no-op cases", () => {

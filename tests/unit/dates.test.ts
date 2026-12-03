@@ -50,6 +50,20 @@ describe("isIsoDate / assertIsoDate", () => {
     expect(isIsoDate("2026-03-00")).toBe(false);
     expect(() => assertIsoDate("2026-02-30")).toThrow(RangeError);
   });
+
+  it("enforces IsoDateSchema's 1900-01-01 … 2999-12-31 range", () => {
+    for (const d of ["1899-12-31", "1800-06-01", "0000-01-01", "3000-01-01", "9999-12-31"]) {
+      expect(isIsoDate(d)).toBe(false);
+      expect(() => assertIsoDate(d)).toThrow(RangeError);
+    }
+    expect(isIsoDate("1900-01-01")).toBe(true);
+    expect(isIsoDate("2999-12-31")).toBe(true);
+    expect(serverDates.isIsoDate("3000-01-01")).toBe(false);
+  });
+
+  it("throws a value-free message", () => {
+    expect(() => assertIsoDate("2026-9-05")).toThrow(/^Invalid IsoDate: expected YYYY-MM-DD$/);
+  });
 });
 
 describe("addDays", () => {
@@ -79,6 +93,20 @@ describe("addDays", () => {
     expect(addDays("2026-11-01", 1)).toBe("2026-11-02");
     vi.stubEnv("TZ", "Pacific/Kiritimati");
     expect(addDays("2026-12-31", 1)).toBe("2027-01-01");
+  });
+
+  it("validates its input range but not its output (empty-range arithmetic at the bounds)", () => {
+    expect(addDays("1900-01-01", -1)).toBe("1899-12-31");
+    expect(addDays("2999-12-31", 1)).toBe("3000-01-01");
+    expect(() => addDays("1899-12-31", 1)).toThrow(RangeError);
+    expect(() => addDays("3000-01-01", -1)).toThrow(RangeError);
+  });
+
+  it("throws RangeError when the result leaves 4-digit years", () => {
+    expect(() => addDays("2026-01-01", 3_000_000)).toThrow(RangeError); // year > 9999
+    expect(() => addDays("2026-01-01", -800_000)).toThrow(RangeError); // year < 0
+    expect(() => addDays("2026-01-01", 1e9)).toThrow(RangeError); // beyond the JS Date range
+    expect(addDays("1900-01-01", -693_961)).toBe("0000-01-01"); // 693_595 days to 0001-01-01 + 366 (year 0 is leap)
   });
 
   it("throws RangeError for invalid dates and non-integer offsets", () => {
@@ -114,6 +142,12 @@ describe("diffDays", () => {
   it("throws RangeError for invalid input on either side", () => {
     expect(() => diffDays("2026-12-01", "nope")).toThrow(RangeError);
     expect(() => diffDays("2026-13-01", "2026-12-01")).toThrow(RangeError);
+  });
+
+  it("throws RangeError for out-of-range input on either side", () => {
+    expect(() => diffDays("3000-01-01", "2026-01-01")).toThrow(RangeError);
+    expect(() => diffDays("2026-01-01", "1899-12-31")).toThrow(RangeError);
+    expect(diffDays("2999-12-31", "1900-01-01")).toBe(401_766);
   });
 
   it("round-trips with addDays", () => {

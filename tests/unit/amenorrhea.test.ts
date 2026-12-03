@@ -393,6 +393,60 @@ describe("computeAmenorrheaState: no data", () => {
     expect(() => computeAmenorrheaState({ today: "2026-02-30", logs: [], regimens: [] })).toThrow(RangeError);
     expect(() => computeAmenorrheaState({ today: "today", logs: [], regimens: [] })).toThrow(RangeError);
   });
+
+  it("rejects a today outside 1900-01-01 … 2999-12-31", () => {
+    expect(() => computeAmenorrheaState({ today: "3000-01-01", logs: [], regimens: [] })).toThrow(RangeError);
+    expect(() => computeAmenorrheaState({ today: "1800-06-01", logs: [], regimens: [] })).toThrow(RangeError);
+    expect(() => computeAmenorrheaState({ today: "1899-12-31", logs: [], regimens: [] })).toThrow(RangeError);
+    expect(run([], [], "1900-01-01").anchorType).toBeNull();
+    expect(run([log("2999-12-01", "natural_period")], [], "2999-12-31")).toMatchObject({
+      anchorDate: "2999-12-01",
+      daysWithoutNaturalBleed: 30,
+    });
+  });
+});
+
+describe("computeAmenorrheaState: every input date is validated", () => {
+  it("a malformed log date throws instead of silently sorting as 'future' (was: withdrawal_bleed Day 61)", () => {
+    expect(() =>
+      computeAmenorrheaState({
+        today: "2026-12-01",
+        logs: [
+          { logDate: "2026-9-05", cycleSignal: "natural_period" },
+          { logDate: "2026-10-01", cycleSignal: "withdrawal_bleed" },
+        ],
+        regimens: [],
+      }),
+    ).toThrow(RangeError);
+  });
+
+  it.each(["2026-9-05", "2026-02-30", "26-09-05", "", "1899-12-31", "3000-01-01"])(
+    "log date %j throws RangeError (future, past or 'none' signal alike) without echoing it",
+    (bad) => {
+      for (const logs of [[log(bad)], [log(ago(3), "natural_period"), log(bad, "withdrawal_bleed")]]) {
+        let error: unknown;
+        try {
+          computeAmenorrheaState({ today: TODAY, logs, regimens: [] });
+        } catch (err) {
+          error = err;
+        }
+        expect(error).toBeInstanceOf(RangeError);
+        if (bad !== "") expect((error as Error).message).not.toContain(bad);
+      }
+    },
+  );
+
+  it("validates regimen startedAt and endedAt, including future and non-pill-stop regimens", () => {
+    for (const bad of [
+      regimen("2026-9-05", null),
+      regimen("1899-12-31", ago(10), true),
+      regimen(ago(30), "2026-11-3", true),
+      regimen(ago(30), "3000-01-01", false),
+      regimen("3000-01-01", null),
+    ]) {
+      expect(() => computeAmenorrheaState({ today: TODAY, logs: [log(ago(5))], regimens: [bad] })).toThrow(RangeError);
+    }
+  });
 });
 
 describe("computeAmenorrheaState: determinism", () => {
