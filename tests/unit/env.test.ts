@@ -5,10 +5,33 @@ import {
   getAppEnv,
   getDbEnv,
   getEnv,
+  getLlmEnv,
   getLoginEnv,
+  getOriginEnv,
   getSessionEnv,
   getShortcutEnv,
 } from "@/lib/server/env";
+
+const LLM_KEYS = [
+  "LLM_PROVIDER",
+  "GEMINI_API_KEY",
+  "GEMINI_MODEL",
+  "OLLAMA_BASE_URL",
+  "OLLAMA_MODEL",
+  "LLM_TIMEOUT_PARSE_MS",
+  "LLM_TIMEOUT_BRIEF_MS",
+  "APP_ORIGIN",
+] as const;
+
+const LLM_DEFAULTS = {
+  LLM_PROVIDER: "mock",
+  GEMINI_API_KEY: null,
+  GEMINI_MODEL: "gemini-2.5-flash",
+  OLLAMA_BASE_URL: "http://localhost:11434",
+  OLLAMA_MODEL: "qwen2.5:7b-instruct",
+  LLM_TIMEOUT_PARSE_MS: 12000,
+  LLM_TIMEOUT_BRIEF_MS: 25000,
+};
 
 const VALID = {
   DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/pmos_tracker",
@@ -22,6 +45,8 @@ const VALID = {
 beforeEach(() => {
   for (const [key, value] of Object.entries(VALID)) vi.stubEnv(key, value);
   vi.stubEnv("DATABASE_SSL", undefined);
+  // Isolate from the developer shell: every LLM/origin variable starts unset.
+  for (const key of LLM_KEYS) vi.stubEnv(key, undefined);
 });
 
 afterEach(() => {
@@ -30,7 +55,49 @@ afterEach(() => {
 
 describe("env accessors", () => {
   it("parses a complete environment with defaults", () => {
-    expect(getEnv()).toEqual({ ...VALID, DATABASE_SSL: "auto" });
+    expect(getEnv()).toEqual({ ...VALID, DATABASE_SSL: "auto", ...LLM_DEFAULTS, APP_ORIGIN: null });
+  });
+
+  it("LLM env: defaults, normalization, and bounded timeouts", () => {
+    expect(getLlmEnv()).toEqual(LLM_DEFAULTS);
+    vi.stubEnv("LLM_PROVIDER", " Gemini ");
+    vi.stubEnv("GEMINI_API_KEY", "k".repeat(39));
+    vi.stubEnv("OLLAMA_BASE_URL", "http://127.0.0.1:11434///");
+    vi.stubEnv("LLM_TIMEOUT_PARSE_MS", "5000");
+    expect(getLlmEnv()).toMatchObject({
+      LLM_PROVIDER: "gemini",
+      GEMINI_API_KEY: "k".repeat(39),
+      OLLAMA_BASE_URL: "http://127.0.0.1:11434",
+      LLM_TIMEOUT_PARSE_MS: 5000,
+    });
+    vi.stubEnv("LLM_PROVIDER", "openai");
+    expect(() => getLlmEnv()).toThrow(/LLM_PROVIDER/);
+    vi.stubEnv("LLM_PROVIDER", "mock");
+    for (const bad of ["999", "120001", "1.5", "abc"]) {
+      vi.stubEnv("LLM_TIMEOUT_BRIEF_MS", bad);
+      expect(() => getLlmEnv()).toThrow(/LLM_TIMEOUT_BRIEF_MS/);
+    }
+  });
+
+  it("LLM env errors never echo the Gemini key", () => {
+    vi.stubEnv("GEMINI_API_KEY", "secret-gemini-key-value");
+    vi.stubEnv("LLM_TIMEOUT_PARSE_MS", "1");
+    let message = "";
+    try {
+      getLlmEnv();
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toMatch(/LLM_TIMEOUT_PARSE_MS/);
+    expect(message).not.toContain("secret-gemini-key-value");
+  });
+
+  it("APP_ORIGIN is optional and normalized to an origin", () => {
+    expect(getOriginEnv()).toEqual({ APP_ORIGIN: null });
+    vi.stubEnv("APP_ORIGIN", "https://pmos.example.com/some/path?q=1");
+    expect(getOriginEnv()).toEqual({ APP_ORIGIN: "https://pmos.example.com" });
+    vi.stubEnv("APP_ORIGIN", "ftp://pmos.example.com");
+    expect(() => getOriginEnv()).toThrow(/APP_ORIGIN/);
   });
 
   it("applies defaults for blank DATABASE_SSL and APP_TIMEZONE", () => {

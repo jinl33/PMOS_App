@@ -22,6 +22,26 @@ export const DEFAULT_APP_TIMEZONE = "Asia/Seoul";
 /** The published .env.example value. Never a valid passcode (treated as misconfiguration). */
 export const APP_PASSCODE_PLACEHOLDER = "change-me-at-least-8-chars";
 
+export const LLM_PROVIDER_NAMES = ["mock", "gemini", "ollama"] as const;
+export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+export const DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434";
+export const DEFAULT_OLLAMA_MODEL = "qwen2.5:7b-instruct";
+export const DEFAULT_LLM_TIMEOUT_PARSE_MS = 12_000;
+export const DEFAULT_LLM_TIMEOUT_BRIEF_MS = 25_000;
+const LLM_TIMEOUT_MIN_MS = 1_000;
+const LLM_TIMEOUT_MAX_MS = 120_000;
+
+const timeoutMs = (fallback: number) =>
+  z.preprocess(
+    blankToUndefined,
+    z.coerce
+      .number()
+      .int("must be an integer number of milliseconds")
+      .min(LLM_TIMEOUT_MIN_MS, `must be at least ${LLM_TIMEOUT_MIN_MS}`)
+      .max(LLM_TIMEOUT_MAX_MS, `must be at most ${LLM_TIMEOUT_MAX_MS}`)
+      .default(fallback),
+  );
+
 export class EnvError extends Error {
   constructor(message: string) {
     super(message);
@@ -59,6 +79,27 @@ const field = {
   SHORTCUT_API_TOKEN: z
     .preprocess(blankToUndefined, z.string().optional())
     .transform((v) => (v !== undefined && v.length >= SHORTCUT_TOKEN_MIN_LENGTH ? v : null)),
+  LLM_PROVIDER: z.preprocess(
+    (v) => (typeof v === "string" ? blankToUndefined(v.trim().toLowerCase()) : v),
+    z.enum(LLM_PROVIDER_NAMES).default("mock"),
+  ),
+  /** Required only when LLM_PROVIDER = "gemini" (checked by lib/ai/provider.ts, never echoed). */
+  GEMINI_API_KEY: z.preprocess(blankToUndefined, z.string().optional()).transform((v) => v ?? null),
+  GEMINI_MODEL: z.preprocess(blankToUndefined, z.string().default(DEFAULT_GEMINI_MODEL)),
+  OLLAMA_BASE_URL: z.preprocess(
+    blankToUndefined,
+    z
+      .url({ protocol: /^https?$/ })
+      .default(DEFAULT_OLLAMA_BASE_URL)
+      .transform((v) => v.replace(/\/+$/, "")),
+  ),
+  OLLAMA_MODEL: z.preprocess(blankToUndefined, z.string().default(DEFAULT_OLLAMA_MODEL)),
+  LLM_TIMEOUT_PARSE_MS: timeoutMs(DEFAULT_LLM_TIMEOUT_PARSE_MS),
+  LLM_TIMEOUT_BRIEF_MS: timeoutMs(DEFAULT_LLM_TIMEOUT_BRIEF_MS),
+  /** Optional pinned origin for the CSRF same-origin check; normalized to scheme://host[:port] or null. */
+  APP_ORIGIN: z
+    .preprocess(blankToUndefined, z.url({ protocol: /^https?$/ }).optional())
+    .transform((v) => (v === undefined ? null : new URL(v).origin)),
 };
 
 const EnvSchema = z.object(field);
@@ -75,6 +116,16 @@ const ShortcutEnvSchema = z.object({
   DEFAULT_USER_ID: field.DEFAULT_USER_ID,
 });
 const LoginEnvSchema = z.object({ APP_PASSCODE: field.APP_PASSCODE });
+const LlmEnvSchema = z.object({
+  LLM_PROVIDER: field.LLM_PROVIDER,
+  GEMINI_API_KEY: field.GEMINI_API_KEY,
+  GEMINI_MODEL: field.GEMINI_MODEL,
+  OLLAMA_BASE_URL: field.OLLAMA_BASE_URL,
+  OLLAMA_MODEL: field.OLLAMA_MODEL,
+  LLM_TIMEOUT_PARSE_MS: field.LLM_TIMEOUT_PARSE_MS,
+  LLM_TIMEOUT_BRIEF_MS: field.LLM_TIMEOUT_BRIEF_MS,
+});
+const OriginEnvSchema = z.object({ APP_ORIGIN: field.APP_ORIGIN });
 
 export type Env = z.output<typeof EnvSchema>;
 export type DbEnv = z.output<typeof DbEnvSchema>;
@@ -83,6 +134,8 @@ export type SessionEnv = z.output<typeof SessionEnvSchema>;
 /** SHORTCUT_API_TOKEN is null when unset or shorter than 32 chars (bearer auth disabled). */
 export type ShortcutEnv = z.output<typeof ShortcutEnvSchema>;
 export type LoginEnv = z.output<typeof LoginEnvSchema>;
+export type LlmEnv = z.output<typeof LlmEnvSchema>;
+export type OriginEnv = z.output<typeof OriginEnvSchema>;
 
 const cache = new Map<string, { raw: ReadonlyArray<string | undefined>; value: unknown }>();
 
@@ -135,4 +188,14 @@ export function getShortcutEnv(): ShortcutEnv {
 /** APP_PASSCODE (login only). */
 export function getLoginEnv(): LoginEnv {
   return load("login", LoginEnvSchema);
+}
+
+/** LLM provider selection, model names, endpoints, and timeouts (lib/ai/provider.ts only). */
+export function getLlmEnv(): LlmEnv {
+  return load("llm", LlmEnvSchema);
+}
+
+/** APP_ORIGIN (nullable) for the cookie-write same-origin check. */
+export function getOriginEnv(): OriginEnv {
+  return load("origin", OriginEnvSchema);
 }
