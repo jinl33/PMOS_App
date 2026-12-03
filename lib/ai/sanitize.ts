@@ -19,7 +19,8 @@
  *       (targeted NFKC); every other Unicode decimal digit (Arabic-Indic,
  *       Extended Arabic-Indic, …) and single circled digits (⓪ ①–⑨ ⓿ ⓵–⓽ ❶–❾
  *       ➀–➈ ➊–➒) → ASCII digits; ⑩–⑳ are left alone (ambiguous);
- *     - apostrophes ’ ‘ ʼ ′ → ', dashes ‐ ‑ ‒ – — ― − → -, space separators → " ".
+ *     - apostrophes ’ ‘ ʼ ′ → ', dashes ‐ ‑ ‒ – — ― − → -, ㅡ between digits → -,
+ *       space separators → " ".
  *     Full-string NFKC is NOT used: it rewrites Hangul compatibility jamo
  *     ("ㅠ", "ㅋ") and units ("㎏", "℃") that are ordinary health-note text.
  *  1. URLs → [link]   2. emails → [email]   3. ctx clinic/person names
@@ -153,6 +154,8 @@ const CIRCLED_DIGITS = new Map<string, string>(
 const CIRCLED_DIGIT_RE = new RegExp(`[${[...CIRCLED_DIGITS.keys()].join("")}]`, "gu");
 const APOSTROPHES = /[\u2018\u2019\u02BC\u2032]/gu;
 const DASH_VARIANTS = /[\u2010-\u2015\u2212]/gu;
+/** Hangul vowel ㅡ typed as a dash, only between digits ("010ㅡ1234ㅡ5678"); never elsewhere. */
+const HANGUL_EU_DASH = /(?<=\d)\u3161(?=\d)/gu;
 const SPACE_SEPARATORS = /\p{Zs}/gu;
 
 /**
@@ -176,6 +179,7 @@ function normalizeText(text: string): string {
     .replace(CIRCLED_DIGIT_RE, (c) => CIRCLED_DIGITS.get(c) as string)
     .replace(APOSTROPHES, "'")
     .replace(DASH_VARIANTS, "-")
+    .replace(HANGUL_EU_DASH, "-")
     .replace(SPACE_SEPARATORS, " ");
 }
 
@@ -313,24 +317,35 @@ const PLUS82_RE = new RegExp(
     `${KO_SEP}\\d{3,4}${KO_SEP}\\d{4}(?!\\d)`,
   "gu",
 );
+/** Optional bracket around a Korean prefix, with optional inner spaces: "(02)", "( 010 )", "[02]", "【02】", "02)". */
+const KO_OPEN = "(?:[(\\[【]\\s*)?";
+const KO_CLOSE = "(?:\\s*[)\\]】])?";
 /** Mobile 01X with an optional bracketed prefix: "(010) 9876-5432", "(010)-1234-5678". */
 const KO_MOBILE_RE = new RegExp(
-  `(?<![\\d+])${NOT_AFTER_US_STATE}\\(?01[016789]\\)?${KO_SEP}\\d{3,4}${KO_SEP}\\d{4}(?!\\d)`,
+  `(?<![\\d+])${NOT_AFTER_US_STATE}${KO_OPEN}01[016789]${KO_CLOSE}${KO_SEP}\\d{3,4}${KO_SEP}\\d{4}(?!\\d)`,
   "gu",
 );
+/**
+ * Mobile 01X-XXXX-XXXX written with "/", "_" or "~" (the same mark both times).
+ * Only this mobile shape: dates ("12/01", "2026/12/01") and ranges ("1~2번") stay text.
+ */
+const KO_MOBILE_ALT_SEP_RE = /(?<![\d+/_~])01[016789]([/_~])\d{3,4}\1\d{4}(?![\d/_~])/gu;
 /** Landline/VoIP/toll-free/safe numbers (02, 0[3-6]X, 070, 080, 050X), optionally bracketed: "(02) 555-1234", "031)1234-5678". */
 const KO_LANDLINE_RE = new RegExp(
-  `(?<![\\d+])${NOT_AFTER_US_STATE}\\(?0(?:2|50\\d|[3-6]\\d|70|80)\\)?${KO_SEP}\\d{3,4}${KO_SEP}\\d{4}(?!\\d)`,
+  `(?<![\\d+])${NOT_AFTER_US_STATE}${KO_OPEN}0(?:2|50\\d|[3-6]\\d|70|80)${KO_CLOSE}${KO_SEP}\\d{3,4}${KO_SEP}\\d{4}(?!\\d)`,
   "gu",
 );
 const REP_NUMBER_UNIT =
   "(?:kcal|cal|kj|칼로리|킬로칼로리|보|걸음|steps?|ml|mg|mcg|kg|g|iu|원|won|개|분|회|시간|초|일|cc|km|m|미터|%|퍼센트)";
 /**
- * Korean representative numbers 15XX/16XX/18XX-XXXX (1588-1234, 1644 1234),
- * unless a unit or a range follows ("1600-1800kcal", "1500-1600보", "1600-1800 kcal").
+ * Korean representative numbers 15XX/16XX/18XX-XXXX (1588-1234, 1644 1234,
+ * "TEL.1588-1234", "대표번호,1588-1234"), unless a unit or a range follows
+ * ("1600-1800kcal", "1500-1600보", "1600-1800 kcal"). "." or "," blocks a match
+ * only after a digit, so decimals and thousands ("3.1588-1234", "11,588-1234")
+ * stay text.
  */
 const REP_NUMBER_RE = new RegExp(
-  `(?<![\\d+.,])1[568]\\d{2}${KO_SEP}\\d{4}(?!\\d)(?![.,]\\d)(?!\\s*[-~]\\s*\\d)(?!${REP_NUMBER_UNIT})` +
+  `(?<![\\d+])(?<!\\d[.,])1[568]\\d{2}${KO_SEP}\\d{4}(?!\\d)(?![.,]\\d)(?!\\s*[-~]\\s*\\d)(?!${REP_NUMBER_UNIT})` +
     `(?!\\s+${REP_NUMBER_UNIT}(?![가-힣a-z]))`,
   "giu",
 );
@@ -358,7 +373,7 @@ const intlPhoneReplacer = (match: string) => {
  * (dates like 20261201, 7-digit "5551234") are kept on purpose: too ambiguous.
  */
 /** ASCII word boundaries, so ids/hex tokens ("0123456789abcdef…") never count as phones. */
-const CONTIGUOUS_PHONE_RE = /(?<![\w+.,])(?:[01]\d{9,10}|[2-9]\d{9})(?!\w)(?![.,]\d)/gu;
+const CONTIGUOUS_PHONE_RE = /(?<![\w+])(?<!\d[.,])(?:[01]\d{9,10}|[2-9]\d{9})(?!\w)(?![.,]\d)/gu;
 
 /* 6. Addresses ------------------------------------------------------ */
 
@@ -388,23 +403,32 @@ const roadReplacer = (match: string, road: string) => (ROAD_STOP.has(road) ? mat
 const KO_LOT_RE = /(?<![가-힣0-9])[가-힣][가-힣0-9]*?(?:동|리|가)\s?(?:산\s?)?\d{1,5}(?:-\d{1,5})?\s?번지/gu;
 
 /**
- * Whole words ending in 동 that are activities/medical terms, not neighborhoods
- * ("운동 1-2", "이동 중"). Matched as whole words so real dongs such as 대연동
- * or 효자동 are not stopped by a suffix; compounds ending in 운동 (근력운동,
- * 장운동) are the one suffix family kept, since no dong name ends in 운동.
+ * Activity words that are never neighborhoods: compounds ending in 운동/활동/행동
+ * (근력운동, 신체활동, 배변활동, 이상행동) and heart-rate terms. A district word
+ * in front does not make them an address ("강남구 운동 1-2" stays text).
+ */
+const NEVER_DONG_RE = /^(?:[가-힣]*(?:운동|활동|행동)|심박동|심장박동)$/u;
+/**
+ * Words ending in 동 that are usually not neighborhoods ("운동 1-2", "이동 중"):
+ * the families above plus compounds ending in 이동 (suffix match), and other
+ * words matched whole, so real dongs such as 대연동 or 효자동 are not stopped by
+ * a suffix. These ambiguous ones (이동, 연동, 파동, …) are real dong names too,
+ * so a district word in front overrides them for lot addresses.
  */
 const DONG_STOP_RE =
-  /^(?:[가-힣]*운동|활동|이동|행동|노동|감동|충동|진동|변동|태동|연동|자동|공동|작동|출동|소동|난동|파동|박동|심박동|심장박동|맥동|유동|거동|기동|율동|요동|약동|아동|혼동|선동|발동|가동|구동|부동|동동)$/u;
+  /^(?:[가-힣]*(?:운동|활동|행동|이동)|노동|감동|충동|진동|변동|태동|연동|자동|공동|작동|출동|소동|난동|파동|박동|심박동|심장박동|맥동|유동|거동|기동|율동|요동|약동|아동|혼동|선동|발동|가동|구동|부동|동동)$/u;
 /**
  * Lot address with a hyphenated number, optionally led by its 구/시/군
  * ("분당구 정자동 178-1", "성수동2가 123-4"). A district word right before the
- * 동 word overrides DONG_STOP_RE ("수지구 이동 12-3", "제주시 연동 312-1").
+ * 동 word overrides DONG_STOP_RE ("수지구 이동 12-3", "제주시 연동 312-1"), but
+ * never NEVER_DONG_RE ("강남구 운동 1-2", "신체활동 2-3" stay text).
  */
 const KO_DONG_LOT_RE = new RegExp(
   `(?<![가-힣0-9])(([가-힣]{1,4}?(?:구|시|군))\\s+)?([가-힣][가-힣0-9]*?동(?:\\d{1,2}가)?)\\s?\\d{1,5}-\\d{1,5}${KO_AFTER_NUMBER}`,
   "gu",
 );
 function dongLotReplacer(match: string, districtPart: string | undefined, district: string | undefined, dong: string): string {
+  if (NEVER_DONG_RE.test(dong)) return match;
   if (district !== undefined && !REGION_STOP_RE.test(district)) return TOKEN.address;
   if (DONG_STOP_RE.test(dong)) return match;
   return (districtPart ?? "") + TOKEN.address;
@@ -412,9 +436,12 @@ function dongLotReplacer(match: string, districtPart: string | undefined, distri
 
 const KO_APT_RE = /(?<!\d)\d{1,4}\s?동\s?\d{1,5}\s?호/gu;
 
-/** Whole words ending in 시/군/구 that are not districts ("서울 친구", "서울 다시"). */
+/**
+ * Words ending in 시/군/구 that are not districts ("서울 친구", "서울 다시"),
+ * matched whole, except the 친구 family, matched as a suffix (남자친구, 여자친구).
+ */
 const REGION_STOP_RE =
-  /^(?:친구|식구|가구|도구|연구|요구|입구|출구|기구|야구|축구|농구|배구|탁구|족구|장구|창구|완구|문구|공구|전구|지구|안구|혈구|백혈구|적혈구|림프구|호중구|단핵구|다시|역시|혹시|잠시|당시|동시|즉시|항시|임시|일시|정시|몇시|한시|두시|세시|네시|감시|무시|표시|지시|제시|개시|도시|수시|평시|상시|아군|국군|해군|공군|육군|장군)$/u;
+  /^(?:[가-힣]*친구|남친|여친|식구|가구|도구|연구|요구|입구|출구|기구|야구|축구|농구|배구|탁구|족구|장구|창구|완구|문구|공구|전구|지구|안구|혈구|백혈구|적혈구|림프구|호중구|단핵구|다시|역시|혹시|잠시|당시|동시|즉시|항시|임시|일시|정시|몇시|한시|두시|세시|네시|감시|무시|표시|지시|제시|개시|도시|수시|평시|상시|아군|국군|해군|공군|육군|장군)$/u;
 const KO_REGION_L1 =
   "(?:서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주|충청북|충청남|전라북|전라남|경상북|경상남)(?:특별자치시|특별자치도|특별시|광역시|시|도)?";
 const KO_REGION_RE = new RegExp(
@@ -571,7 +598,7 @@ const KO_NOT_NAME_PREFIXES = new Set([
   "지난", "지금", "지시", "주말", "주사", "나중", "하루", "하나", "우리", "한번", "한약", "한방", "한의", "한참",
   "한달", "한마", "정말", "진짜", "진료", "진맥", "진찰", "진단", "원래", "전화",
   "전에", "전부", "남편", "남친", "남자", "엄마", "오빠", "고모", "고민", "이모", "신랑", "방문", "문진", "조금",
-  "차라", "금방", "금요", "마침", "성함", "기분", "기억", "소개", "소견",
+  "차라", "금방", "금요", "마침", "성함", "기분", "기억", "소개", "소견", "권장", "권고",
 ]);
 
 /**
@@ -603,7 +630,9 @@ function koPersonReplacer(match: string, surname: string, given: string, space: 
 /**
  * Titles written BEFORE a surname-led name: "한의사 김지영", "원장 김지영이",
  * "닥터 김". The name must end at a word boundary or a particle, and "의사 한 명"
- * (a count) is not "Doctor Han".
+ * (a count) is not "Doctor Han". Without a space after the title, a bare
+ * surname is not enough ("원장이", "의사도", "원장은" are title + particle), so
+ * at least one given-name syllable is required.
  */
 const KO_PREFIX_TITLES = "한의사|부원장|대표원장|원장|닥터|의사";
 const KO_NAME_FOLLOWER = "(?:께서|에게|한테|이랑|이|가|은|는|을|를|의|도|만|께|랑|과|와|님|씨)";
@@ -624,7 +653,8 @@ function koPrefixedPersonReplacer(
   follower: string | undefined,
 ): string {
   const particleWord = given === "" && KO_SURNAME_PARTICLE_WORDS.has(surname + (follower ?? ""));
-  return hasKoNameShape(surname, given, true) && !isNotAKoName(surname, given, "") && !particleWord
+  const separated = space !== "" || given !== "";
+  return separated && hasKoNameShape(surname, given, true) && !isNotAKoName(surname, given, "") && !particleWord
     ? title + space + TOKEN.person
     : match;
 }
@@ -640,18 +670,25 @@ const ROMAN_KO_PERSON_RE = new RegExp(
 
 /**
  * English titles, case-insensitive ("Dr. Kim", "dr kim", "DR. KIM"); the title
- * is kept ("Dr. [person]"). A name word is capitalized (or all caps) or a
- * romanized Korean surname, so "MS diagnosis" and "dr said" stay text. One
- * apostrophe after the first letter is part of a name (O'Brien); a possessive
- * 's is not ("Ms. [person]'s clinic").
+ * is kept ("Dr. [person]") and up to three name tokens are replaced
+ * ("Dr. Kim Ji Young" → "Dr. [person]").
+ * - First name word: capitalized, or a romanized Korean surname, so "MS diagnosis"
+ *   and "dr said" stay text. After ALL-CAPS DR/MR/MS without a period it must be
+ *   ALL CAPS or a romanized surname: "MS Contin", "MR Angiography" stay text.
+ * - A Hangul word after a title must be surname-led and pass the Korean name
+ *   checks ("dr 말로는", "doctor 정말" stay text); a bare surname needs a
+ *   capitalized title ("Dr. 김"); one trailing particle is kept ("Dr. [person]이").
+ * - Further tokens are consumed only while capitalized and not common words.
+ * One apostrophe after the first letter is part of a name (O'Brien); a
+ * possessive 's is not ("Ms. [person]'s clinic").
  */
 const EN_TITLES = "dr|mr|mrs|ms|mx|prof|professor|doctor";
 const EN_NAME_WORD = "[a-z](?:'(?!s\\b))?[a-z]+(?:-[a-z]+)*";
 const EN_PERSON_RE = new RegExp(
-  `(?<![a-z])(${EN_TITLES})(\\.?\\s+)(${EN_NAME_WORD}|[가-힣]{1,4})((?:[ \\t]+(?!(?:${EN_TITLES})\\b)${EN_NAME_WORD})?)`,
+  `(?<![a-z])(${EN_TITLES})(\\.?\\s+)(${EN_NAME_WORD}|[가-힣]{1,4})((?:[ \\t]+(?!(?:${EN_TITLES})\\b)${EN_NAME_WORD}){0,2})`,
   "giu",
 );
-/** Words that follow a title but are not names. */
+/** Words (and medical terms) that follow a title but are not names. */
 const EN_NOT_NAME_WORDS = new Set([
   "said", "says", "told", "tells", "recommended", "recommends", "prescribed", "prescribes", "gave", "gives", "wants",
   "wanted", "thinks", "thought", "was", "is", "will", "would", "could", "should", "and", "or", "the", "a", "an",
@@ -659,14 +696,45 @@ const EN_NOT_NAME_WORDS = new Set([
   "for", "with", "about", "also", "again", "just", "only", "then", "now", "if", "but", "so", "as", "asked", "asks",
   "suggested", "suggests", "called", "calls", "did", "does", "has", "had", "have", "ordered", "orders", "checked",
   "checks", "saw", "sees", "noted", "mentioned", "explained", "here", "there", "this", "that", "my", "your", "our",
-  "his", "her", "their", "clinic", "hospital", "please", "thanks",
+  "his", "her", "their", "clinic", "hospital", "please", "thanks", "mri", "ct", "pet", "ecg", "ekg", "contin",
+  "angiography", "angiogram", "scan", "test", "tests", "result", "results",
 ]);
-const isEnNameWord = (word: string) =>
-  /^[가-힣]/u.test(word) ||
-  (!EN_NOT_NAME_WORDS.has(word.toLowerCase()) && (/^[A-Z]/u.test(word) || ROMAN_SURNAME_SET.has(word.toLowerCase())));
+const EN_CAPS_ABBREV_TITLE = /^(?:DR|MR|MS)$/u;
+const KO_TRAILING_PARTICLE = new Set([..."이가은는을를의도만께랑과와"]);
+
+function isEnFirstName(word: string, capsAbbrevTitle: boolean): boolean {
+  const lower = word.toLowerCase();
+  if (EN_NOT_NAME_WORDS.has(lower)) return false;
+  return ROMAN_SURNAME_SET.has(lower) || (capsAbbrevTitle ? word === word.toUpperCase() : /^[A-Z]/u.test(word));
+}
+const isEnRestName = (word: string) => /^[A-Z]/u.test(word) && !EN_NOT_NAME_WORDS.has(word.toLowerCase());
+
+/** A Hangul word after an English title: surname-led, name-shaped, not a common word. */
+function isKoNameAfterTitle(word: string, capitalizedTitle: boolean): boolean {
+  const two = KO_SURNAMES_TWO.find((s) => word.startsWith(s));
+  const surname = two ?? word.slice(0, 1);
+  if (two === undefined && !KO_SURNAMES_ONE.includes(surname)) return false;
+  const given = word.slice(surname.length);
+  return (given !== "" || capitalizedTitle) && hasKoNameShape(surname, given, true) && !isNotAKoName(surname, given, "");
+}
+
 function enPersonReplacer(match: string, title: string, sep: string, first: string, rest: string): string {
-  if (!isEnNameWord(first)) return match;
-  return title + sep + TOKEN.person + (rest !== "" && isEnNameWord(rest.trim()) ? "" : rest);
+  let nameEnd: number;
+  if (/^[가-힣]/u.test(first)) {
+    const capitalized = /^[A-Z]/u.test(title);
+    if (isKoNameAfterTitle(first, capitalized)) nameEnd = first.length;
+    else if (KO_TRAILING_PARTICLE.has(first.slice(-1)) && isKoNameAfterTitle(first.slice(0, -1), capitalized)) {
+      nameEnd = first.length - 1;
+    } else nameEnd = 0;
+  } else {
+    const capsAbbrev = EN_CAPS_ABBREV_TITLE.test(title) && !sep.startsWith(".");
+    nameEnd = isEnFirstName(first, capsAbbrev) ? first.length : 0;
+  }
+  if (nameEnd === 0) return match;
+  const tokens = rest.match(/[ \t]+\S+/gu) ?? [];
+  let consumed = 0;
+  while (consumed < tokens.length && isEnRestName(tokens[consumed].trim())) consumed++;
+  return title + sep + TOKEN.person + first.slice(nameEnd) + tokens.slice(consumed).join("");
 }
 
 /* ------------------------------------------------------------------ */
@@ -689,6 +757,7 @@ const RULES: readonly Rule[] = [
   // 5. phones
   regexRule("phone", PLUS82_RE, TOKEN.phone),
   regexRule("phone", KO_MOBILE_RE, TOKEN.phone),
+  regexRule("phone", KO_MOBILE_ALT_SEP_RE, TOKEN.phone),
   regexRule("phone", KO_LANDLINE_RE, TOKEN.phone),
   regexRule("phone", REP_NUMBER_RE, repNumberReplacer),
   regexRule("phone", US_PHONE_RE, TOKEN.phone),

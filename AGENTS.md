@@ -75,6 +75,8 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - Every `lib/ai/sanitize.ts` call takes a ScrubContext from `buildScrubContext(allUserRegimens)`; never pass `{}` in production code.
 - M3: add compile-time branded types in `lib/ai/sanitize.ts` (e.g., `SanitizedText`, `SanitizedLlmPayload`) produced only by sanitize functions; `lib/ai/provider.ts` accepts only those types, so raw strings cannot reach a provider.
 - Prompt payload keys must not use forbidden names (`notes`, `id`, `userId`, `clinicName`, …); use e.g. `noteSnippets`.
+- Keep epoch/numeric timestamps and long numeric ids out of prompt payloads: `findPii` treats 10–13-digit numbers as phone/RRN and `assertNoPii` would throw on clean data.
+- Clinic briefs (M3): when `countSuppressedReason === "active_pill_regimen"`, the deterministic summary table states the pill regimen is active (no count yet) — never "Day null", "N/A", or a blank cell.
 - `assertNoPii` runs on the exact payload right before every provider call. A `PiiLeakError` is handled like an LLM failure: still persist `raw_note`, return the calm fallback, log only the categories.
 - `/api/parse-note` sends a sanitized "today so far" summary from the stored row (at minimum `han_yak_doses` and the prior `raw_note`). `han_yak_doses` from the LLM is the updated DAILY TOTAL. The mock provider must honor this, so a contract test proves stored 1 + "저녁 한약도 먹음" → 2.
 

@@ -63,6 +63,14 @@ const BRACKETED_KO_PHONES = [
   "T. 02)555-1234",
 ];
 
+/** Representative numbers right after "." or "," (Reviewer BLOCKER, re-review). */
+const REP_AFTER_PUNCT: Array<[input: string, expected: string]> = [
+  ["TEL.1588-1234", "TEL.[phone]"],
+  ["T.1577-1234", "T.[phone]"],
+  ["대표번호,1588-1234", "대표번호,[phone]"],
+  ["02-555-1234,1588-1234", "[phone],[phone]"],
+];
+
 const POSITIVE: Record<string, Case[]> = {
   "clinic via ctx": [
     ["exact", "가상테스트한의원 다녀옴", "[clinic] 다녀옴", CLINIC_CTX],
@@ -119,6 +127,16 @@ const POSITIVE: Record<string, Case[]> = {
     ["apostrophe surname", "Dr. O'Brien", "Dr. [person]"],
     ["smart-apostrophe surname", "Dr. O’Brien", "Dr. [person]"],
     ["second title not swallowed", "Mr. And Mrs. Kim", "Mr. And Mrs. [person]"],
+    ["three romanized name tokens", "Dr. Kim Ji Young said rest", "Dr. [person] said rest"],
+    ["three romanized name tokens at the end", "Dr. Kim Ji Young", "Dr. [person]"],
+    ["Professor + full name", "Professor Lee Min Ho", "Professor [person]"],
+    ["ALL-CAPS title, no period, ALL-CAPS name", "DR KIM 상담", "DR [person] 상담"],
+    ["ALL-CAPS title, no period, romanized surname", "MR Kim called", "MR [person] called"],
+    ["Dr. + full Hangul name", "Dr. 김지은 추천", "Dr. [person] 추천"],
+    ["Dr. + Hangul name + particle", "Dr. 김이 말함", "Dr. [person]이 말함"],
+    ["lowercase title + full Hangul name", "dr 김지영 말로는", "dr [person] 말로는"],
+    ["Dr. + two-syllable surname", "Dr. 남궁민", "Dr. [person]"],
+    ["title glued to a full name", "원장김지영", "원장[person]"],
     ["Dr. + Hangul name", "Dr. 김 추천", "Dr. [person] 추천"],
     ["romanized surname + 원장님", "Kim 원장님 said ok", "[person] 원장님 said ok"],
     ["romanized full name + 선생님", "Jiyoung Park 선생님", "[person] 선생님"],
@@ -154,6 +172,16 @@ const POSITIVE: Record<string, Case[]> = {
     ["representative 1644 spaced", "1644 1234", "[phone]"],
     ["representative contiguous", "15771234", "[phone]"],
     ["representative 1800 + particle", "1800-1234로 전화", "[phone]로 전화"],
+    ...REP_AFTER_PUNCT.map(([v, expected]): Case => [`representative after punctuation ${v}`, v, expected]),
+    ["10-digit run after a label dot", "TEL.01012345678", "TEL.[phone]"],
+    ["spaced parentheses (landline)", "( 02 ) 555-1234", "[phone]"],
+    ["spaced parentheses (mobile)", "( 010 ) 1234-5678", "[phone]"],
+    ["square brackets", "[02] 555-1234", "[phone]"],
+    ["lenticular brackets", "【02】555-1234", "[phone]"],
+    ["Hangul ㅡ as a dash", "010ㅡ1234ㅡ5678", "[phone]"],
+    ["mobile with slashes", "010/1234/5678", "[phone]"],
+    ["mobile with underscores", "010_1234_5678", "[phone]"],
+    ["mobile with tildes", "010~1234~5678", "[phone]"],
     ["US parens", "(555) 123-4567", "[phone]"],
     ["US +1 spaces", "+1 555 123 4567", "[phone]"],
     ["US dots", "555.123.4567", "[phone]"],
@@ -184,6 +212,7 @@ const POSITIVE: Record<string, Case[]> = {
     ["dong ending in a stop word (whole-word match)", "대연동 12-3", "[address]"],
     ["dong ending in 자동 (whole-word match)", "효자동 1-2", "[address]"],
     ["stopped district word kept", "친구 역삼동 1-2", "친구 [address]"],
+    ["친구 family not folded into a road", "남자친구 테헤란로 123", "남자친구 [address]"],
     ["apartment unit", "101동 1203호", "[address]"],
     ["region pair", "서울시 강남구 살아요", "[address] 살아요"],
     ["three-level region", "경기도 성남시 분당구", "[address]"],
@@ -381,6 +410,14 @@ const HEALTH_NUMBERS_AND_DATES = [
   "Magnesium 300mg",
   "36.5",
   "1234567890.5",
+  // "." or "," right after a digit is a decimal/thousands mark, not a label.
+  "3.1588-1234",
+  "11,588-1234",
+  // Slashes, underscores and tildes are phone separators only in the mobile shape.
+  "12/01",
+  "2026/12/01",
+  "2026_12_01",
+  "1~2번",
   "+5 1 2",
   "+99 1234 1234 1234 1234",
   // Representative-number shapes followed by a unit or a range are health values.
@@ -463,6 +500,20 @@ const PERSON_TRAPS = [
   "MS diagnosis",
   "dr said rest",
   "200 ms delay",
+  // A particle glued to a prefix title is not a name (re-review NIT 1).
+  "원장이 맥 짚어줌",
+  "원장은 괜찮대",
+  "의사도 괜찮대",
+  "원장이랑 상담함",
+  "의사인 친구가 그럼",
+  "의사 권장량 지켜야 함",
+  // Hangul or medical words after an English title (re-review NIT 4).
+  "doctor 말로는 2주 더 먹으래",
+  "dr 말로는 괜찮대",
+  "doctor 정말 친절",
+  "dr 안 계심",
+  "MS Contin",
+  "MR Angiography 예정",
 ];
 
 const ADDRESS_TRAPS = [
@@ -479,6 +530,16 @@ const ADDRESS_TRAPS = [
   "이동 1-2",
   "친구 이동 1-2",
   "심장박동 120-130",
+  // Compound activity words + a unit-less range (re-review NIT 2).
+  "신체활동 2-3",
+  "배변활동 1-2",
+  "야외활동 1-2",
+  "일상활동 2-3",
+  "장활동 1-2",
+  "강남구 운동 1-2",
+  // The 친구 family is not a district (re-review NIT 3).
+  "서울 남자친구랑 만남",
+  "부산 여자친구 집",
   "새로 2 받음",
   "따로 2 먹음",
   "버스로 30분",
@@ -505,6 +566,7 @@ const NORMALIZATION_KEEPS = [
   "한약 Batch #1",
   "Inositol",
   "⑩번 ⑳",
+  "아침ㅡ점심",
 ];
 
 describe("scrubText — negative table (must survive unchanged)", () => {
@@ -590,6 +652,7 @@ describe("scrubText — bypass attempts", () => {
     expect(scrubText("３７．２도", NO_CTX)).toBe("37.2도");
     expect(scrubText("① 한약 ② 산책", NO_CTX)).toBe("1 한약 2 산책");
     expect(scrubText("‘Note’ saved — tap", NO_CTX)).toBe("'Note' saved - tap");
+    expect(scrubText("3ㅡ4번", NO_CTX)).toBe("3-4번");
   });
 });
 
@@ -613,6 +676,11 @@ describe("scrubText — documented heuristic trade-offs", () => {
     ["lowercase English facility", "the Mayo clinic"],
     ["ctx name boundary", "Janet Roe"],
     ["ctx name boundary (ASCII)", "Annual checkup"],
+    ["comma-separated mobile (residual)", "010,1234,5678"],
+    ["colon-separated mobile (residual)", "010:1234:5678"],
+    ["mixed separators", "010/1234_5678"],
+    ["title glued to a bare surname", "닥터김"],
+    ["lowercase non-Korean name after a title", "dr smith"],
   ])("not redacted without ctx (false negative): %s", (_label, input) => {
     expect(scrubText(input, PERSON_CTX)).toBe(input);
   });
@@ -1021,6 +1089,12 @@ describe("findPii", () => {
 
   it("allows the recommended noteSnippets key", () => {
     expect(findPii({ noteSnippets: ["저녁 한약도 먹음"] }, NO_CTX)).toEqual([]);
+  });
+
+  it.each(REP_AFTER_PUNCT.map(([v]) => [v]))("detects a representative number after punctuation: %s", (value) => {
+    const result = findPii({ note: value }, NO_CTX);
+    expect(result).toEqual(["phone"]);
+    expect(JSON.stringify(result)).not.toContain("1234");
   });
 
   it("scans object keys and numbers too", () => {
