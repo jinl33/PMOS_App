@@ -677,6 +677,8 @@ export type PushSubscribeRequest = z.infer<typeof PushSubscribeRequestSchema>;
 
 export const API_ERROR_CODES = [
   "unauthorized",
+  /** 403: e.g., cookie-authenticated write failing the same-origin (CSRF) check. */
+  "forbidden",
   "validation_error",
   "not_found",
   "conflict",

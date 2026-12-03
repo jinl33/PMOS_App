@@ -18,7 +18,9 @@ Source of truth: `SPEC.md`. If this file and SPEC.md disagree, SPEC.md wins — 
 - `npm run db:seed` — reset DEFAULT_USER_ID data to the `transition-60` scenario (anchor pill_stop, Day 60)
 - `npm run db:seed -- --scenario=guardrail-92` — reset DEFAULT_USER_ID to the Day-92 fixture (obgyn_check_nudge)
 - `npm run dev` | `npm run build` | `npm run lint` | `npm run typecheck`
-- `npm test` — Vitest; always runs with `LLM_PROVIDER=mock`; no network
+- `npm test` — Vitest (projects `unit` + `integration`); always `LLM_PROVIDER=mock`; no network. Integration needs `docker compose up -d db`.
+- `npm run test:unit` — unit project only (no DB)
+- `npm run test:integration` — route tests against the dedicated `pmos_tracker_test` DB (auto-created + migrated by `tests/integration/globalSetup.ts`; refuses non-local hosts and names not ending in `_test`). Files run sequentially.
 - `npm run test:e2e` — Playwright, 390x844 viewport (added in M4)
 
 Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-exists=.env.local`.
@@ -34,7 +36,7 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 | Owner        | Paths |
 |--------------|-------|
 | Orchestrator | root config (package.json, package-lock.json, tsconfig.json, next.config.ts, eslint.config.mjs, vitest.config.ts, docker-compose.yml, .env.example, .gitignore), AGENTS.md, SPEC.md, `lib/domain/types.ts`, git commits |
-| Backend      | `db/`, `lib/domain/*` except types.ts, `lib/ai/`, `lib/auth/`, `lib/server/` (env, clock), `app/api/` (shared route helpers in `app/api/_lib/`), `proxy.ts`, `tests/unit/`, `tests/api/` |
+| Backend      | `db/`, `lib/domain/*` except types.ts, `lib/ai/`, `lib/auth/`, `lib/server/` (env, clock, repo), `app/api/` (shared route helpers in `app/api/_lib/`), `proxy.ts`, `tests/unit/`, `tests/api/`, `tests/integration/` except `globalSetup.ts` and `db-harness.test.ts` (Orchestrator-owned harness) |
 | Frontend     | `app/**` except `app/api/`, `components/`, `lib/i18n/`, `public/` |
 | QA           | `tests/e2e/`, `playwright.config.ts` |
 | Reviewer     | read-only, everywhere |

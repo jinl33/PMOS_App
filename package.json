@@ -12,7 +12,9 @@
     "test:watch": "vitest",
     "db:migrate": "tsx --env-file-if-exists=.env.local db/migrate.ts",
     "db:seed": "tsx --env-file-if-exists=.env.local db/seed.ts",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "test:unit": "vitest run --project unit",
+    "test:integration": "vitest run --project integration"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

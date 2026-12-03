@@ -176,6 +176,8 @@ All LLM calls go through lib/ai/provider.ts so the underlying model can be mocke
 5.1 POST /api/parse-note — Bilingual Daily Note → Structured JSON
 Input: { logDate: "YYYY-MM-DD", rawNote: string, existingLog?: PartialDailyLog }
 
+Persistence order (never lose input): (1) in one transaction, upsert the day's row and append rawNote to raw_note, set updated_at; (2) call the LLM outside any transaction, with the "today so far" context built from the row as it was BEFORE step 1; (3) on success, in a second transaction re-read the row FOR UPDATE and merge the parsed fields onto that fresh row (han_yak via resolveHanYakDoses against the fresh stored value), set llm_parsed_json, user_verified = false, updated_at. On any LLM failure step 3 is skipped and the response is status 'fallback' with the calm message.
+
 Behavior: Calls Gemini Structured Outputs (responseMimeType: "application/json", temperature: 0.1) using the strict schema below. Merges non-null extracted fields onto the day's daily_logs row without wiping manually tapped fields unless explicitly overridden, saves raw extraction to llm_parsed_json, sets user_verified = false, and returns the merged log so the UI can show lightweight confirmation chips.
 
 Same-day context: before calling the LLM, the server builds a sanitized summary of the day's current state from the stored daily_logs row (source of truth; the client's existingLog is only a hint, and Shortcut bearer calls send none). At minimum it includes the current han_yak_doses and the existing raw_note (scrubbed by sanitize.ts), plus cycle_signal, energy_level, body_signals and supplements_taken when present. The context only helps the LLM classify the note; it never asks the LLM to do arithmetic.
@@ -245,7 +247,9 @@ Mapping hints:
 5.2 POST /api/briefs/weekly — Calm Weekly Reflection
 Input: { dateTo?: "YYYY-MM-DD", language?: "ko" | "en" } (defaults to trailing 7 days).
 
-Caching: Return existing row from generated_briefs if one was already generated for the same (brief_type, language, date_from, date_to) and no daily_logs row in the window has updated_at later than the brief's created_at, and freshly recomputed WindowStats equal the stored computed_stats (this catches regimen edits) (unless forceRegenerate: true). Every daily_logs write sets updated_at = now(). The same cache rule applies to /api/briefs/clinic.
+Caching (stale-proof): a cached generated_briefs row for the same (brief_type, language, date_from, date_to) is reused only when ALL hold: forceRegenerate is not true; the row's input_digest equals a fresh digest = sha256 of canonical JSON {promptVersion, briefType, language, lookbackDays, freshly computed WindowStats, sanitized note snippets} (this catches regimen edits made via PATCH /api/regimens/:id, which do not touch daily_logs); no daily_logs row in the window has updated_at later than the row's created_at; and the row's model_used is not 'fallback-template'. Every daily_logs write sets updated_at = now(). The same cache rule applies to /api/briefs/clinic. Migration 002_brief_input_digest.sql adds `generated_briefs.input_digest TEXT` (nullable; rows without a digest are never reused).
+
+LLM timeouts and brief fallback: every provider call uses an AbortController timeout (LLM_TIMEOUT_PARSE_MS, default 12000, for /api/parse-note; LLM_TIMEOUT_BRIEF_MS, default 25000, for briefs). On timeout, provider error, invalid JSON, schema failure, or a PiiLeakError, briefs return the deterministic content (clinic: the summary table) plus a calm template narrative, stored with model_used = 'fallback-template' (never served from cache). A deterministic output guard rejects LLM narratives that contain calendar-date predictions, ovulation/period forecasts, dosage-change advice, or guilt language, and uses the template instead.
 
 Prompt Contract: Feed WindowStats + sanitized raw_note snippets. Instruct the LLM to write 2–3 calm, supportive sentences noting subtle shifts (e.g., energy, warmth, digestion, or consistency). Strictly forbid guilt language, period date predictions, or medical advice.
 
@@ -262,6 +266,10 @@ obgyn_visit (OB/GYN View): Focus on exact pill discontinuation date (if logged),
 
 6. REST API Surface
 All /api/* routes (except /api/auth/login and /api/health) require a valid signed session cookie and resolve userId via getCurrentUserId(). proxy.ts (Next.js 16 name for middleware) performs a first check, and every route handler re-checks auth itself (defense in depth; never rely on proxy alone).
+
+CSRF (same-origin) rule: every cookie-authenticated POST/PUT/PATCH/DELETE must carry an Origin header (or, if absent, a Referer) whose origin equals APP_ORIGIN when set, otherwise the request's own host; anything else → 403 { error: { code: "forbidden" } }. Requests authenticated by the Shortcut bearer token on its 3 allowlisted routes are exempt (iOS Shortcuts send no Origin). POST /api/auth/login is public and exempt.
+
+Unknown /api/* paths return a JSON 404 ApiError. POST /api/push/subscribe accepts only https endpoints whose host is not localhost, an IP literal in a loopback/private/link-local/unique-local range, or a *.local / *.internal name.
 
 Apple Shortcuts bearer auth: when SHORTCUT_API_TOKEN is configured (minimum 32 characters; shorter or empty values disable bearer auth), `Authorization: Bearer <SHORTCUT_API_TOKEN>` is accepted as an alternative to the session cookie ONLY on PUT /api/logs/:date, POST /api/parse-note, and POST /api/logs/quick. Bearer requests resolve to DEFAULT_USER_ID. Comparison is constant-time. Every other route rejects bearer-only requests with 401. Shortcut requests must send a JSON body (`Content-Type: application/json`, "Request Body: JSON" in Apple Shortcuts); other content types get 415.
 
@@ -512,3 +520,8 @@ Commit discipline: Keep changes cleanly separated by Milestone (1 through 4) and
 - 한약 from notes (Option A, owner-approved): the LLM returns han_yak_count (integer >= 0) + han_yak_scope ("day_total" | "additional" | null); TypeScript computes day_total → clamp(n, 0, 3), additional → Math.min(3, (stored ?? 0) + n); mismatched or invalid pairs are a no-op that keeps stored while other parsed fields still apply.
 - Active pill regimen (Option A, owner-approved): while an is_baseline_pill_stop regimen is active on today (ended_at null or after today), daysWithoutNaturalBleed = null, guardrailLevel = 'none', countSuppressedReason = 'active_pill_regimen'. The Home header then shows only the active regimen label.
 - Same-day ordering of two different one-day regimens in regimenChanges: grouped per regimen (its started before its ended); owner accepted as is.
+- M3 (owner-approved): same-origin check applies only to cookie-authenticated writes; bearer requests on the 3 Shortcut routes are exempt.
+- M3 (owner-approved): brief cache validity uses an input digest over fresh WindowStats + sanitized note snippets (+ prompt version), plus the daily_logs.updated_at check; migration 002 adds generated_briefs.input_digest.
+- M3 (owner-approved): AbortController timeouts in lib/ai/provider.ts (12 s parse-note, 25 s briefs); every failure path keeps raw_note and falls back calmly.
+- M3: /api/parse-note persists raw_note before calling the LLM and merges parsed fields in a second transaction on the freshly re-read row.
+- M3: lib/ai/sanitize.ts exports branded SanitizedText / SanitizedLlmPayload; lib/ai/provider.ts accepts only these, so raw strings cannot reach a provider.
