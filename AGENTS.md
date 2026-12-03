@@ -77,6 +77,7 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - Prompt payload keys must not use forbidden names (`notes`, `id`, `userId`, `clinicName`, …); use e.g. `noteSnippets`.
 - Keep epoch/numeric timestamps and long numeric ids out of prompt payloads: `findPii` treats 10–13-digit numbers as phone/RRN and `assertNoPii` would throw on clean data.
 - Clinic briefs (M3): when `countSuppressedReason === "active_pill_regimen"`, the deterministic summary table states the pill regimen is active (no count yet) — never "Day null", "N/A", or a blank cell.
+- Sanitize backlog (M2 reviewer NITs, non-blocking): glued representative numbers (`1588-1234,1577-1234`), rare brackets (`{02}`, `<02>`, `(1588)1234`), over-redacted `원장이라서/이세요/이었다/이니까`, and pin the remaining residuals (`MS Jones`, `DR Smith`, `dr 김`, `1.1588-1234`) in the trade-off test list.
 - `assertNoPii` runs on the exact payload right before every provider call. A `PiiLeakError` is handled like an LLM failure: still persist `raw_note`, return the calm fallback, log only the categories.
 - `/api/parse-note` sends a sanitized "today so far" summary from the stored row (at minimum `han_yak_doses` and the prior `raw_note`). `han_yak_doses` from the LLM is the updated DAILY TOTAL. The mock provider must honor this, so a contract test proves stored 1 + "저녁 한약도 먹음" → 2.
 
@@ -115,7 +116,7 @@ Findings / Risks: one bullet per issue, or None
 
 ## Milestones
 - [x] M1 Foundation, DB & Auth — `db:migrate` + `db:seed` clean (both scenarios); unauthenticated `/api/today` → 401; Shortcut bearer allowlist enforced
-- [ ] M2 Domain + unit tests — amenorrhea, stats, sanitize; boundaries 74/75/89/90; anchor most-recent rule + tie-breaks; `npm test` 100% green
+- [x] M2 Domain + unit tests — amenorrhea, stats, sanitize; boundaries 74/75/89/90; anchor most-recent rule + tie-breaks; `npm test` 100% green
 - [ ] M3 CRUD + LLM routes — all `/api/*` incl. `/api/logs/quick`; provider mock|gemini|ollama; contract tests green under mock; build green
 - [ ] M4 PWA UI + blind E2E — 4 screens, manifest/SW, KR/EN, print CSS; lint, test, build, E2E all green
 
