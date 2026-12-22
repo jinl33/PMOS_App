@@ -107,6 +107,7 @@ No pgvector, RAG, CV/OCR, OAuth providers, Python services, or cycle/ovulation p
 ## Tests
 - Never skip, delete, or loosen an assertion to pass a gate. Fix the code or report FAIL.
 - Tests never call a real LLM or external network.
+- Integration tests share `pmos_tracker_test`: never run `test:integration` / `test:coverage` / `npm test` concurrently with another agent. Check `pgrep -fl vitest` first; concurrent runs produce false cross-run failures.
 
 ## Subagent report format (mandatory)
 ```

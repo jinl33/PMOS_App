@@ -7,7 +7,13 @@ import { POST as parseNote } from "@/app/api/parse-note/route";
 import { closePool, getPool } from "@/db";
 import { __setLlmProviderForTests, type LlmJsonRequest, type LlmProvider } from "@/lib/ai/provider";
 import { PiiLeakError } from "@/lib/ai/sanitize";
-import { PARSE_NOTE_FALLBACK_MESSAGE, ParseNoteResponseSchema, type ParsedNote } from "@/lib/domain/types";
+import {
+  PARSE_NOTE_FALLBACK_MESSAGE,
+  ParseNoteResponseSchema,
+  RAW_NOTE_MAX_CHARS,
+  RAW_NOTE_STORED_MAX_CHARS,
+  type ParsedNote,
+} from "@/lib/domain/types";
 import {
   bearerRequest,
   cookieRequest,
@@ -186,6 +192,17 @@ describe("POST /api/parse-note — parsed (mock provider)", () => {
     expect(row?.raw_note?.split("\n").sort()).toEqual(["밤 한약도 먹음", "저녁 한약도 먹음"].sort());
   });
 
+  it("concurrent notes on a brand-new day both land (insert race → SQL append path)", async () => {
+    for (let round = 0; round < 5; round += 1) {
+      await resetDb();
+      await Promise.all([
+        postOk({ logDate: DAY, rawNote: "아침 메모" }),
+        postOk({ logDate: DAY, rawNote: "저녁 메모" }),
+      ]);
+      expect((await storedRow())?.raw_note?.split("\n").sort()).toEqual(["아침 메모", "저녁 메모"].sort());
+    }
+  });
+
   it("merges onto the FRESH row: a tap written while the LLM runs is the base for 'additional'", async () => {
     await insertLog(USER, DAY, { hanYakDoses: 1 });
     const { provider } = spyProvider(async () => {
@@ -332,6 +349,66 @@ describe("POST /api/parse-note — fallback keeps raw_note", () => {
     expect(body.log.rawNote).toBe("오늘 메모");
     expect(body.log.hanYakDoses).toBeNull();
     expect((await storedRow())?.raw_note).toBe("오늘 메모");
+  });
+});
+
+describe("POST /api/parse-note — stored raw_note cap (RAW_NOTE_STORED_MAX_CHARS)", () => {
+  const NOTE = "저녁 한약도 먹음";
+  /** A stored note that leaves exactly `room` characters after the "\n" separator. */
+  const priorWithRoom = (room: number) => "가".repeat(RAW_NOTE_STORED_MAX_CHARS - 1 - room);
+
+  async function expectRejectedUnchanged(res: Response, prior: string, calls: unknown[]) {
+    await expectApiError(res, 400, "validation_error");
+    const row = await storedRow();
+    expect(row?.raw_note).toBe(prior);
+    expect(row?.updated_at.toISOString()).toBe(OLD);
+    expect(row?.han_yak_doses).toBe(1);
+    expect(row?.llm_parsed_json).toBeNull();
+    expect(row?.user_verified).toBe(true);
+    expect(calls).toHaveLength(0);
+    expect(consoleText()).not.toContain(NOTE);
+  }
+
+  it("an append that lands exactly on the cap succeeds", async () => {
+    expect(RAW_NOTE_STORED_MAX_CHARS).toBe(16000);
+    const prior = priorWithRoom(NOTE.length);
+    await insertLog(USER, DAY, { hanYakDoses: 1, rawNote: prior, updatedAt: OLD });
+    const { provider, calls } = spyProvider(() => ({ ...EMPTY_PARSE, han_yak_count: 1, han_yak_scope: "additional" }));
+    __setLlmProviderForTests(provider);
+
+    const body = await postOk({ logDate: DAY, rawNote: NOTE });
+
+    expect(body.status).toBe("parsed");
+    expect(body.log.rawNote).toBe(`${prior}\n${NOTE}`);
+    expect(body.log.rawNote).toHaveLength(RAW_NOTE_STORED_MAX_CHARS);
+    expect(body.log.hanYakDoses).toBe(2);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("cap + 1 → 400 validation_error; row unchanged (raw_note, updated_at); no LLM call", async () => {
+    const prior = priorWithRoom(NOTE.length - 1);
+    await insertLog(USER, DAY, { hanYakDoses: 1, rawNote: prior, updatedAt: OLD });
+    const { provider, calls } = spyProvider(() => EMPTY_PARSE);
+    __setLlmProviderForTests(provider);
+
+    await expectRejectedUnchanged(await post({ logDate: DAY, rawNote: NOTE }), prior, calls);
+  });
+
+  it("the Shortcut bearer path gets the same 400 with nothing written", async () => {
+    const prior = priorWithRoom(0);
+    await insertLog(USER, DAY, { hanYakDoses: 1, rawNote: prior, updatedAt: OLD });
+    const { provider, calls } = spyProvider(() => EMPTY_PARSE);
+    __setLlmProviderForTests(provider);
+
+    const res = await parseNote(bearerRequest("/api/parse-note", { method: "POST", json: { logDate: DAY, rawNote: NOTE } }));
+    await expectRejectedUnchanged(res, prior, calls);
+  });
+
+  it("a blank stored note is replaced, so a full-size submission never counts the blank against the cap", async () => {
+    await insertLog(USER, DAY, { rawNote: " ".repeat(RAW_NOTE_STORED_MAX_CHARS) });
+    const note = "가".repeat(RAW_NOTE_MAX_CHARS);
+    const body = await postOk({ logDate: DAY, rawNote: note });
+    expect(body.log.rawNote).toBe(note);
   });
 });
 

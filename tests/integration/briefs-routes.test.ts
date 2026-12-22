@@ -240,7 +240,14 @@ describe("brief fallback (template) rows are never served from cache", () => {
     const failed = await ok(weekly());
     expect(failed.cached).toBe(false);
     expect(failed.brief.modelUsed).toBe(FALLBACK_MODEL_USED);
-    expect(failed.brief.contentMd).toBe(generateBrief.fallbackNarrative("weekly_reflection", "en", failed.brief.computedStats));
+    expect(failed.brief.contentMd).toBe(
+      generateBrief.composeFallbackBrief({
+        kind: "weekly_reflection",
+        language: "en",
+        lookbackDays: 7,
+        stats: failed.brief.computedStats,
+      }),
+    );
 
     const stillFailing = await ok(weekly());
     expect(stillFailing.cached).toBe(false);
@@ -274,31 +281,65 @@ describe("brief fallback (template) rows are never served from cache", () => {
     expect(brief.contentMd).not.toContain("2026-12-15");
   });
 
-  it("PiiLeakError from prepareBrief → deterministic fallback, no provider call, categories-only log", async () => {
+  it.each([
+    ["hanuiwon_visit", "en", "## Reflection", "_This brief summarizes logged observations only. It is not a diagnosis or treatment advice._"],
+    ["obgyn_visit", "ko", "## 기록 돌아보기", "_이 요약은 기록된 관찰만 정리한 것으로, 진단이나 치료 조언이 아니에요._"],
+  ] as const)(
+    "PiiLeakError from prepareBrief (%s/%s) → composeFallbackBrief, no provider call, categories-only log",
+    async (briefType, language, heading, disclaimer) => {
+      const request = { briefType, lookbackDays: 30, language, dateTo: DAY };
+      vi.mocked(generateBrief.prepareBrief).mockImplementationOnce(() => {
+        throw new PiiLeakError(["phone", "email"]);
+      });
+      const { provider, calls } = spyProvider();
+      __setLlmProviderForTests(provider);
+
+      const { brief, cached } = await ok(clinic(request));
+
+      expect(cached).toBe(false);
+      expect(calls).toHaveLength(0);
+      expect(brief.modelUsed).toBe(FALLBACK_MODEL_USED);
+      const stats = brief.computedStats;
+      expect(brief.contentMd).toBe(
+        generateBrief.composeFallbackBrief({ kind: briefType, language, lookbackDays: 30, stats }),
+      );
+      const header = generateBrief.renderClinicHeaderMd(stats, briefType, language, 30);
+      expect(brief.contentMd.startsWith(`${header}\n\n${heading}\n\n`)).toBe(true);
+      expect(brief.contentMd).toContain(heading);
+      expect(brief.contentMd).toContain(generateBrief.fallbackNarrative(briefType, language, stats));
+      expect(brief.contentMd.endsWith(disclaimer)).toBe(true);
+      expect(await digestOf(brief.id)).toBeNull();
+      const logged = warn.mock.calls.map((args) => args.join(" ")).join("\n");
+      expect(logged).toContain("phone, email");
+
+      // Same layout as runBrief's own fallback for the same window (provider failure).
+      __setLlmProviderForTests(spyProvider(() => Promise.reject(new Error("HTTP 500"))).provider);
+      const providerFallback = await ok(clinic({ ...request, forceRegenerate: true }));
+      expect(providerFallback.brief.modelUsed).toBe(FALLBACK_MODEL_USED);
+      expect(providerFallback.brief.contentMd).toBe(brief.contentMd);
+
+      // Neither fallback row is ever reused.
+      __setLlmProviderForTests(null);
+      const next = await ok(clinic(request));
+      expect(next.cached).toBe(false);
+      expect(next.brief.modelUsed).toBe(MOCK_MODEL_USED);
+    },
+  );
+
+  it("PiiLeakError on the weekly brief → composeFallbackBrief (template narrative only)", async () => {
     vi.mocked(generateBrief.prepareBrief).mockImplementationOnce(() => {
-      throw new PiiLeakError(["phone", "email"]);
+      throw new PiiLeakError(["email"]);
     });
-    const { provider, calls } = spyProvider();
-    __setLlmProviderForTests(provider);
-
-    const { brief, cached } = await ok(clinic({ ...OBGYN_30, briefType: "hanuiwon_visit" }));
-
-    expect(cached).toBe(false);
-    expect(calls).toHaveLength(0);
+    const { brief } = await ok(weekly());
     expect(brief.modelUsed).toBe(FALLBACK_MODEL_USED);
-    const header = generateBrief.renderClinicHeaderMd(brief.computedStats, "hanuiwon_visit", "en", 30);
     expect(brief.contentMd).toBe(
-      `${header}\n\n${generateBrief.fallbackNarrative("hanuiwon_visit", "en", brief.computedStats)}`,
+      generateBrief.composeFallbackBrief({
+        kind: "weekly_reflection",
+        language: "en",
+        lookbackDays: 7,
+        stats: brief.computedStats,
+      }),
     );
-    expect(await digestOf(brief.id)).toBeNull();
-    const logged = warn.mock.calls.map((args) => args.join(" ")).join("\n");
-    expect(logged).toContain("phone, email");
-
-    // The PII fallback row is never reused.
-    __setLlmProviderForTests(null);
-    const next = await ok(clinic({ ...OBGYN_30, briefType: "hanuiwon_visit" }));
-    expect(next.cached).toBe(false);
-    expect(next.brief.modelUsed).toBe(MOCK_MODEL_USED);
   });
 
   it("other prepareBrief errors are not swallowed: 500 ApiError", async () => {

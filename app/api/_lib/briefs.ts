@@ -3,8 +3,8 @@
  *
  * 1. One read-only snapshot: regimens, logs up to dateTo, snapshot time.
  * 2. WindowStats from lib/domain (the LLM never counts); note snippets from the window.
- * 3. prepareBrief (pure). A PiiLeakError serves the deterministic fallback
- *    (clinic header + template narrative) without any provider call.
+ * 3. prepareBrief (pure). A PiiLeakError serves composeFallbackBrief (the same
+ *    deterministic content as runBrief's fallback) without any provider call.
  * 4. Cache: reuse only when forceRegenerate is not set, the input digest and the
  *    canonical WindowStats match, model_used is not the fallback template, and
  *    no log in the window changed after the cached row's created_at.
@@ -13,10 +13,9 @@
  * Logs carry reasons and PII categories only, never note text.
  */
 import {
+  composeFallbackBrief,
   FALLBACK_MODEL_USED,
-  fallbackNarrative,
   prepareBrief,
-  renderClinicHeaderMd,
   runBrief,
   type BriefKind,
   type PreparedBrief,
@@ -56,15 +55,11 @@ export async function serveBrief(input: ServeBriefInput): Promise<BriefResponse>
   } catch (err) {
     if (!(err instanceof PiiLeakError)) throw err;
     console.warn(`[${context}] brief payload blocked (categories: ${err.categories.join(", ")}); serving template`);
-    const narrative = fallbackNarrative(kind, language, stats);
-    const contentMd =
-      kind === "weekly_reflection"
-        ? narrative
-        : `${renderClinicHeaderMd(stats, kind, language, lookbackDays)}\n\n${narrative}`;
     const brief = await insertBrief(userId, {
       ...key,
       computedStats: stats,
-      contentMd,
+      // Byte-identical to runBrief's fallback content (header, reflection heading, template, disclaimer).
+      contentMd: composeFallbackBrief({ kind, language, lookbackDays, stats }),
       modelUsed: FALLBACK_MODEL_USED,
       inputDigest: null,
       createdAt: snapshotAt,

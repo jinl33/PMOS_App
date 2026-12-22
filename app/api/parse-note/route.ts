@@ -12,7 +12,7 @@ import {
   type ParseNoteResponse,
 } from "@/lib/domain/types";
 import { appendRawNote, applyParsedMerge, listRegimens } from "@/lib/server/repo";
-import { jsonOk, parseJsonBody, withApiErrors } from "../_lib/http";
+import { jsonErrorFor, jsonOk, parseJsonBody, withApiErrors } from "../_lib/http";
 
 const CONTEXT = "parse-note";
 
@@ -26,7 +26,8 @@ const fallbackResponse = (log: DailyLog, language: Language): ParseNoteResponse 
 
 /**
  * POST /api/parse-note — cookie (same-origin) or Shortcut bearer (SPEC §5.1).
- * 1. Append rawNote to the day's raw_note and commit (never lose input).
+ * 1. Append rawNote to the day's raw_note and commit (never lose input). An
+ *    append past RAW_NOTE_STORED_MAX_CHARS → 400 validation_error, nothing written.
  * 2. Call the LLM outside any transaction, with a sanitized "today so far"
  *    built from the row as it was before step 1 and a ScrubContext built from
  *    every regimen of the user.
@@ -44,8 +45,11 @@ export const POST = withApiErrors(CONTEXT, async (request: NextRequest) => {
   const { logDate, rawNote } = body.data;
   const language = body.data.language ?? DEFAULT_LANGUAGE;
 
-  // Phase 1: committed before any LLM work.
-  const saved = await appendRawNote(auth.userId, logDate, rawNote);
+  // Phase 1: committed before any LLM work. A note that would overflow the
+  // stored cap is rejected with nothing written and no LLM call.
+  const appended = await appendRawNote(auth.userId, logDate, rawNote);
+  if (!appended.ok) return jsonErrorFor(appended.code, appended.message);
+  const saved = appended.value;
 
   const ctx = buildScrubContext(await listRegimens(auth.userId));
   let dayContext: LlmDayContext | null;

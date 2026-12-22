@@ -8,6 +8,7 @@ import {
   DailyLogSchema,
   LogsRangeResponseSchema,
   QuickActionResponseSchema,
+  RAW_NOTE_STORED_MAX_CHARS,
   type DailyLog,
 } from "@/lib/domain/types";
 import { todayInTimeZone } from "@/lib/server/clock";
@@ -154,6 +155,22 @@ describe("PUT /api/logs/:date", () => {
   it("accepts the Shortcut bearer without Origin", async () => {
     const log = await putOk(DATE, { hanYakDoses: 1 }, "bearer");
     expect(log.hanYakDoses).toBe(1);
+  });
+
+  it("rawNote: accepts RAW_NOTE_STORED_MAX_CHARS (16000) and rejects 16001 with nothing written", async () => {
+    expect(RAW_NOTE_STORED_MAX_CHARS).toBe(16000);
+    const atCap = "가".repeat(RAW_NOTE_STORED_MAX_CHARS);
+    const log = await putOk(DATE, { rawNote: atCap });
+    expect(log.rawNote).toBe(atCap);
+
+    const other = "2026-11-21";
+    await expectApiError(await put(other, { rawNote: `${atCap}가` }), 400, "validation_error");
+    await expectApiError(await put(DATE, { rawNote: `${atCap}가` }), 400, "validation_error");
+    const { rows } = await getPool().query<{ log_date: string; n: number }>(
+      "SELECT log_date, char_length(raw_note)::int AS n FROM daily_logs WHERE user_id = $1 ORDER BY log_date",
+      [USER],
+    );
+    expect(rows).toEqual([{ log_date: DATE, n: RAW_NOTE_STORED_MAX_CHARS }]);
   });
 
   it("never touches another user's row for the same date", async () => {

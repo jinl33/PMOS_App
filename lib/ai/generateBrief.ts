@@ -80,6 +80,17 @@ export interface PreparedBrief {
   payload: SanitizedLlmPayload;
   /** sha256 hex of canonicalJson({ promptVersion, kind, language, lookbackDays, stats (raw), noteSnippets }). */
   inputDigest: string;
+  /** Snapshot of the RAW input stats. Server-only, never sent to the LLM; runBrief's fallback renders from it. */
+  stats: WindowStats;
+}
+
+/** Everything the deterministic fallback brief needs (no notes, no PreparedBrief). */
+export interface FallbackBriefInput {
+  kind: BriefKind;
+  language: Language;
+  lookbackDays: number;
+  /** RAW stats from computeWindowStats. */
+  stats: WindowStats;
 }
 
 export interface BriefRunResult {
@@ -184,11 +195,11 @@ export function prepareBrief(input: PrepareBriefInput): PreparedBrief {
     },
     ctx,
   );
-  const headerMd = kind === "weekly_reflection" ? "" : renderClinicHeaderMd(stats, kind, language, lookbackDays);
+  const headerMd = briefHeaderMd(kind, language, lookbackDays, stats);
   const inputDigest = createHash("sha256")
     .update(canonicalJson({ promptVersion: BRIEF_PROMPT_VERSION, kind, language, lookbackDays, stats, noteSnippets }))
     .digest("hex");
-  return { kind, language, lookbackDays, headerMd, payload, inputDigest };
+  return { kind, language, lookbackDays, headerMd, payload, inputDigest, stats: structuredClone(stats) };
 }
 
 /* ------------------------------------------------------------------ */
@@ -616,31 +627,52 @@ export function fallbackNarrative(kind: BriefKind, language: Language, stats: Wi
 }
 
 /* ------------------------------------------------------------------ */
+/* Content layout (shared by the LLM and fallback paths)               */
+/* ------------------------------------------------------------------ */
+
+/** Clinic briefs: the deterministic header. Weekly: "". */
+function briefHeaderMd(kind: BriefKind, language: Language, lookbackDays: number, stats: WindowStats): string {
+  return kind === "weekly_reflection" ? "" : renderClinicHeaderMd(stats, kind, language, lookbackDays);
+}
+
+/** Weekly: the narrative only. Clinic: headerMd, the reflection heading, the narrative, the disclaimer. */
+function composeBrief(kind: BriefKind, language: Language, headerMd: string, narrative: string): string {
+  if (kind === "weekly_reflection") return narrative;
+  const t = HEADER_TEXT[language];
+  return `${headerMd}\n\n${t.reflectionHeading}\n\n${narrative}\n\n${t.disclaimer}`;
+}
+
+/**
+ * The complete deterministic fallback brief (contentMd), byte-identical to
+ * runBrief's fallback for the same kind, language, lookbackDays and stats.
+ * Needs no PreparedBrief, so it also serves the path where prepareBrief threw
+ * PiiLeakError. Never throws on valid WindowStats.
+ */
+export function composeFallbackBrief(input: FallbackBriefInput): string {
+  const { kind, language, lookbackDays, stats } = input;
+  return composeBrief(kind, language, briefHeaderMd(kind, language, lookbackDays, stats), fallbackNarrative(kind, language, stats));
+}
+
+/* ------------------------------------------------------------------ */
 /* runBrief                                                            */
 /* ------------------------------------------------------------------ */
 
-/** Template counts from the prepared payload's (sanitized) stats; null if unreadable. */
-function payloadCounts(prepared: PreparedBrief): TemplateCounts | null {
-  try {
-    const parsed = WindowStatsSchema.safeParse((JSON.parse(prepared.payload.json) as { stats?: unknown } | null)?.stats);
-    return parsed.success ? { daysLogged: parsed.data.daysLogged, totalDays: parsed.data.totalDaysInWindow } : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Weekly: the narrative only. Clinic: headerMd + "\n\n" + the narrative section (heading, narrative, disclaimer). */
-function composeContent(prepared: PreparedBrief, narrative: string): string {
-  if (prepared.kind === "weekly_reflection") return narrative;
-  const t = HEADER_TEXT[prepared.language];
-  return `${prepared.headerMd}\n\n${t.reflectionHeading}\n\n${narrative}\n\n${t.disclaimer}`;
+/**
+ * runBrief's fallback content: composeFallbackBrief over the prepared stats
+ * snapshot. A hand-built PreparedBrief whose stats are not valid WindowStats
+ * gets the stats-free template under its own headerMd instead of a throw.
+ */
+function fallbackContent(prepared: PreparedBrief): string {
+  const { kind, language, lookbackDays, stats } = prepared;
+  if (WindowStatsSchema.safeParse(stats).success) return composeFallbackBrief({ kind, language, lookbackDays, stats });
+  return composeBrief(kind, language, prepared.headerMd, templateNarrative(kind, language, null));
 }
 
 /**
  * Generates the narrative with LLM_TIMEOUT_BRIEF_MS and composes contentMd.
  * NEVER throws. On timeout, provider error, invalid JSON, schema mismatch,
- * PII block, invalid env, or a guardNarrative rejection: the template
- * narrative, `fallback: true`, `modelUsed: FALLBACK_MODEL_USED`.
+ * PII block, invalid env, or a guardNarrative rejection: composeFallbackBrief
+ * content, `fallback: true`, `modelUsed: FALLBACK_MODEL_USED`.
  */
 export async function runBrief(prepared: PreparedBrief, provider?: LlmProvider): Promise<BriefRunResult> {
   const { kind, language } = prepared;
@@ -659,15 +691,15 @@ export async function runBrief(prepared: PreparedBrief, provider?: LlmProvider):
     if (result.ok) {
       const narrative = result.data.narrative.trim();
       if (guardNarrative(narrative, language, kind).ok) {
-        return { contentMd: composeContent(prepared, narrative), modelUsed: result.modelUsed, fallback: false };
+        return {
+          contentMd: composeBrief(kind, language, prepared.headerMd, narrative),
+          modelUsed: result.modelUsed,
+          fallback: false,
+        };
       }
     }
   } catch {
     // Invalid LLM env (getLlmEnv) or a malformed PreparedBrief: use the template below.
   }
-  return {
-    contentMd: composeContent(prepared, templateNarrative(kind, language, payloadCounts(prepared))),
-    modelUsed: FALLBACK_MODEL_USED,
-    fallback: true,
-  };
+  return { contentMd: fallbackContent(prepared), modelUsed: FALLBACK_MODEL_USED, fallback: true };
 }

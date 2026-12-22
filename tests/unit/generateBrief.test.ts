@@ -4,6 +4,7 @@ import {
   BRIEF_JSON_SCHEMA,
   BRIEF_PROMPT_VERSION,
   BRIEF_SYSTEM_PROMPTS,
+  composeFallbackBrief,
   fallbackNarrative,
   FALLBACK_MODEL_USED,
   guardNarrative,
@@ -818,28 +819,118 @@ describe("runBrief", () => {
     expect(spy.calls).toHaveLength(0);
   });
 
-  it("uses a stats-free template when the payload stats are unreadable, and never throws", async () => {
-    const odd = (json: unknown, kind: BriefKind, language: Language): PreparedBrief => ({
+  it("uses a stats-free template when a hand-built PreparedBrief has unusable stats, and never throws", async () => {
+    const odd = (badStats: unknown, kind: BriefKind, language: Language): PreparedBrief => ({
       kind,
       language,
       lookbackDays: 7,
       headerMd: kind === "weekly_reflection" ? "" : "# Header",
-      payload: toSanitizedLlmPayload(json, {}),
+      payload: toSanitizedLlmPayload({ task: "weekly_brief" }, {}),
       inputDigest: "x",
+      stats: badStats as WindowStats,
     });
     const fail = spyProvider(async () => Promise.reject(new Error("down")));
-    expect(await runBrief(odd({ stats: "nope" }, "weekly_reflection", "en"), fail)).toEqual({
+    expect(await runBrief(odd("nope", "weekly_reflection", "en"), fail)).toEqual({
       contentMd: "Thank you for checking in this week. Take things at whatever pace feels right.",
       modelUsed: FALLBACK_MODEL_USED,
       fallback: true,
     });
-    expect((await runBrief(odd(null, "weekly_reflection", "ko"), fail)).contentMd).toBe(
+    expect((await runBrief(odd(undefined, "weekly_reflection", "ko"), fail)).contentMd).toBe(
       "이번 주도 기록해 주셔서 고마워요. 편한 속도로 이어 가면 충분해요.",
     );
-    const clinic = await runBrief(odd(["x"], "hanuiwon_visit", "en"), fail);
-    expect(clinic.contentMd).toContain("# Header\n\n## Reflection\n\nThe summary above lists what was logged in this window.");
-    const broken = { ...odd({}, "weekly_reflection", "en"), payload: { json: "{" } as unknown as SanitizedLlmPayload };
-    await expect(runBrief(broken, fail)).resolves.toMatchObject({ fallback: true });
+    expect((await runBrief(odd({ ...stats(), daysLogged: -1 }, "hanuiwon_visit", "en"), fail)).contentMd).toBe(
+      "# Header\n\n## Reflection\n\nThe summary above lists what was logged in this window. A written reflection was not prepared this time, so the table is a good place to start the conversation.\n\n_This brief summarizes logged observations only. It is not a diagnosis or treatment advice._",
+    );
+  });
+
+  it("a forged payload still gets the full fallback from the prepared stats", async () => {
+    const prepared = prepareBrief(baseInput({ kind: "obgyn_visit", language: "en" }));
+    const forged = { ...prepared, payload: { json: "{" } as unknown as SanitizedLlmPayload };
+    expect(await runBrief(forged)).toEqual({
+      contentMd: composeFallbackBrief({ kind: "obgyn_visit", language: "en", lookbackDays: 30, stats: stats() }),
+      modelUsed: FALLBACK_MODEL_USED,
+      fallback: true,
+    });
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* composeFallbackBrief                                                */
+/* ------------------------------------------------------------------ */
+
+describe("composeFallbackBrief", () => {
+  const failing = () => spyProvider(async () => Promise.reject(new LlmProviderError("provider_error", "down")));
+  const LOOKBACK: Record<BriefKind, 7 | 30 | 60 | 90> = { weekly_reflection: 7, hanuiwon_visit: 30, obgyn_visit: 60 };
+
+  it.each(
+    KINDS.flatMap((kind) =>
+      LANGUAGES.flatMap((language) => Object.keys(VARIANTS).map((variant) => [kind, language, variant as keyof typeof VARIANTS] as const)),
+    ),
+  )("%s · %s · %s is byte-identical to runBrief's fallback", async (kind, language, variant) => {
+    const s = VARIANTS[variant];
+    const lookbackDays = LOOKBACK[kind];
+    const prepared = prepareBrief(baseInput({ kind, language, lookbackDays, stats: s }));
+    const viaRun = await runBrief(prepared, failing());
+    expect(viaRun).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED });
+    expect(composeFallbackBrief({ kind, language, lookbackDays, stats: s })).toBe(viaRun.contentMd);
+  });
+
+  it("matches runBrief's fallback on seed data in both languages", async () => {
+    for (const kind of KINDS) {
+      for (const language of LANGUAGES) {
+        const input = seedInput(kind, language, "transition-60");
+        const viaRun = await runBrief(prepareBrief(input), failing());
+        expect(composeFallbackBrief(input)).toBe(viaRun.contentMd);
+      }
+    }
+  });
+
+  it("weekly is the template narrative only; clinic is header + reflection heading + template + disclaimer", () => {
+    expect(composeFallbackBrief({ kind: "weekly_reflection", language: "ko", lookbackDays: 7, stats: stats() })).toBe(
+      fallbackNarrative("weekly_reflection", "ko", stats()),
+    );
+    expect(composeFallbackBrief({ kind: "obgyn_visit", language: "en", lookbackDays: 30, stats: stats() })).toBe(
+      `${renderClinicHeaderMd(stats(), "obgyn_visit", "en", 30)}\n\n## Reflection\n\n${fallbackNarrative("obgyn_visit", "en", stats())}\n\n_This brief summarizes logged observations only. It is not a diagnosis or treatment advice._`,
+    );
+    expect(composeFallbackBrief({ kind: "hanuiwon_visit", language: "ko", lookbackDays: 90, stats: stats() })).toBe(
+      `${renderClinicHeaderMd(stats(), "hanuiwon_visit", "ko", 90)}\n\n## 기록 돌아보기\n\n${fallbackNarrative("hanuiwon_visit", "ko", stats())}\n\n_이 요약은 기록된 관찰만 정리한 것으로, 진단이나 치료 조언이 아니에요._`,
+    );
+  });
+
+  it.each(CLINIC_KINDS.flatMap((kind) => LANGUAGES.map((language) => [kind, language] as const)))(
+    "suppressed count (%s · %s): stated plainly, never Day null, N/A or a blank cell",
+    (kind, language) => {
+      const md = composeFallbackBrief({ kind, language, lookbackDays: 30, stats: VARIANTS.suppressed });
+      expect(md).toContain(
+        language === "en"
+          ? "| Days without natural bleed | Count paused while the pill regimen is active (no count yet) |"
+          : "| 자연 생리 없이 지난 일수 | 피임약 복용 중이라 아직 세지 않음 (집계 전) |",
+      );
+      expect(md).not.toMatch(/\bnull\b|N\/A|undefined|NaN|Day null/u);
+      expect(md).not.toMatch(/\|[ \t]*\|/u);
+      const narrative = md.split(/\n\n## (?:Reflection|기록 돌아보기)\n\n/u)[1].split("\n\n")[0];
+      expect(guardNarrative(narrative, language, kind)).toEqual({ ok: true });
+    },
+  );
+
+  it("works without a PreparedBrief, even for stats that make prepareBrief throw PiiLeakError", () => {
+    const leaky = stats({ hanYakAdherence: { daysWithAnyDose: 1, daysWithFullTwoDoses: 1, totalPouchesLogged: 1234567890 } });
+    expect(() => prepareBrief(baseInput({ stats: leaky }))).toThrow(PiiLeakError);
+    const md = composeFallbackBrief({ kind: "obgyn_visit", language: "en", lookbackDays: 30, stats: leaky });
+    expect(md.startsWith("# OB/GYN Visit Brief")).toBe(true);
+    expect(md.endsWith("_This brief summarizes logged observations only. It is not a diagnosis or treatment advice._")).toBe(true);
+  });
+
+  it("prepareBrief snapshots the raw stats, so later caller mutation cannot change the fallback", async () => {
+    const s = structuredClone(stats());
+    const prepared = prepareBrief(baseInput({ kind: "hanuiwon_visit", stats: s }));
+    expect(prepared.stats).toEqual(stats());
+    expect(prepared.stats).not.toBe(s);
+    s.daysLogged = 3;
+    s.activeRegimens = [];
+    const viaRun = await runBrief(prepared, failing());
+    expect(viaRun.contentMd).toBe(composeFallbackBrief({ kind: "hanuiwon_visit", language: "en", lookbackDays: 30, stats: stats() }));
+    expect(viaRun.contentMd.startsWith(prepared.headerMd)).toBe(true);
   });
 });
 

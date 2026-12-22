@@ -12,6 +12,7 @@ import { dailyLogs, type NewDailyLogRow } from "@/db/schema";
 import { mergeParsedNote } from "@/lib/domain/noteMerge";
 import {
   HAN_YAK_MAX_DOSES,
+  RAW_NOTE_STORED_MAX_CHARS,
   type BodySignals,
   type DailyLog,
   type DailyLogPatch,
@@ -19,6 +20,7 @@ import {
   type ParsedNote,
 } from "@/lib/domain/types";
 import { toDailyLogDto } from "./mappers";
+import { repoFail, repoOk, type RepoResult } from "./result";
 
 const logKey = (userId: string, date: IsoDate) => and(eq(dailyLogs.userId, userId), eq(dailyLogs.logDate, date));
 
@@ -155,29 +157,56 @@ export interface AppendRawNoteResult {
   log: DailyLog;
 }
 
+/** 400 message when an append would exceed RAW_NOTE_STORED_MAX_CHARS. Never echoes the note. */
+export const RAW_NOTE_FULL_MESSAGE =
+  `This day's note is full (${RAW_NOTE_STORED_MAX_CHARS} characters), so the new note was not added. ` +
+  "Nothing was changed; please keep your text.";
+
 /**
  * Phase 1 of POST /api/parse-note (SPEC §5.1): in one transaction, lock and
  * read the day's row, then upsert it with `note` appended to raw_note
  * (joined with "\n"; a NULL or blank stored note is replaced) and
  * updated_at = now(). Committed before any LLM call, so the note is never lost.
  * `note` must already be trimmed and non-empty (ParseNoteRequestSchema).
+ *
+ * Stored cap (SPEC §5.1 "Note length"): when the appended note would be longer
+ * than RAW_NOTE_STORED_MAX_CHARS, nothing is written (updated_at unchanged)
+ * and the result is validation_error. The length is checked on the locked
+ * prior row in JS (same unit as the zod caps); the upsert's setWhere repeats
+ * the check for the rare case where the row was inserted concurrently.
  */
-export async function appendRawNote(userId: string, date: IsoDate, note: string): Promise<AppendRawNoteResult> {
+export async function appendRawNote(
+  userId: string,
+  date: IsoDate,
+  note: string,
+): Promise<RepoResult<AppendRawNoteResult>> {
   return withTransaction(async (tx) => {
     const before = await tx.select().from(dailyLogs).where(logKey(userId, date)).for("update").limit(1);
+    const prior = before[0] ?? null;
+    const priorNote = prior?.rawNote ?? null;
+    const next = priorNote === null || priorNote.trim() === "" ? note : `${priorNote}\n${note}`;
+    if (next.length > RAW_NOTE_STORED_MAX_CHARS) return repoFail("validation_error", RAW_NOTE_FULL_MESSAGE);
+
+    const blankStored = sql`${dailyLogs.rawNote} IS NULL OR ${dailyLogs.rawNote} ~ '^[[:space:]]*$'`;
     const rows = await tx
       .insert(dailyLogs)
       .values({ userId, logDate: date, rawNote: note })
       .onConflictDoUpdate({
         target: [dailyLogs.userId, dailyLogs.logDate],
         set: {
-          rawNote: sql`CASE WHEN NULLIF(btrim(${dailyLogs.rawNote}), '') IS NULL THEN ${note}::text
-            ELSE ${dailyLogs.rawNote} || chr(10) || ${note}::text END`,
+          // A locked prior row: the exact value checked above. No prior row but a
+          // concurrent insert won the race: append in SQL so its note is kept.
+          rawNote:
+            prior !== null
+              ? next
+              : sql`CASE WHEN ${blankStored} THEN ${note}::text ELSE ${dailyLogs.rawNote} || chr(10) || ${note}::text END`,
           updatedAt: sql`now()`,
         },
+        setWhere: sql`${blankStored} OR char_length(${dailyLogs.rawNote}) + 1 + ${note.length} <= ${RAW_NOTE_STORED_MAX_CHARS}`,
       })
       .returning();
-    return { previous: before[0] ? toDailyLogDto(before[0]) : null, log: toDailyLogDto(rows[0]) };
+    if (!rows[0]) return repoFail("validation_error", RAW_NOTE_FULL_MESSAGE);
+    return repoOk({ previous: prior ? toDailyLogDto(prior) : null, log: toDailyLogDto(rows[0]) });
   });
 }
 
