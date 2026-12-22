@@ -35,9 +35,9 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 ## File ownership (write scope)
 | Owner        | Paths |
 |--------------|-------|
-| Orchestrator | root config (package.json, package-lock.json, tsconfig.json, next.config.ts, eslint.config.mjs, vitest.config.ts, docker-compose.yml, .env.example, .gitignore), AGENTS.md, SPEC.md, `lib/domain/types.ts`, git commits |
+| Orchestrator | root config (package.json, package-lock.json, tsconfig.json, next.config.ts, eslint.config.mjs, vitest.config.ts, docker-compose.yml, .env.example, .gitignore), `scripts/`, AGENTS.md, SPEC.md, `lib/domain/types.ts`, git commits |
 | Backend      | `db/`, `lib/domain/*` except types.ts, `lib/ai/`, `lib/auth/`, `lib/server/` (env, clock, repo), `app/api/` (shared route helpers in `app/api/_lib/`), `proxy.ts`, `tests/unit/`, `tests/api/`, `tests/integration/` except `globalSetup.ts` and `db-harness.test.ts` (Orchestrator-owned harness) |
-| Frontend     | `app/**` except `app/api/`, `components/`, `lib/i18n/`, `public/` |
+| Frontend     | `app/**` except `app/api/`, `components/`, `lib/i18n/`, `public/`, `tests/unit/ui-*.test.ts` (unit tests for pure UI helpers) |
 | QA           | `tests/e2e/`, `playwright.config.ts` |
 | Reviewer     | read-only, everywhere |
 
