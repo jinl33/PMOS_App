@@ -131,7 +131,8 @@ export default function TodayView() {
         <GuardrailBanner days={state.daysWithoutNaturalBleed} today={today} />
       ) : null}
 
-      <CheckInCard log={log} onSave={save} disabled={switching} />
+      {/* "오늘 한약" only on today; past days use the plain 한약 label. */}
+      <CheckInCard log={log} onSave={save} disabled={switching} variant={view.date === today ? "today" : "day"} />
 
       <SupplementChip
         taken={log.supplementsTaken}
