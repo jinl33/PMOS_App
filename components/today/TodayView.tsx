@@ -1,58 +1,37 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import {
-  DailyLogResponseSchema,
-  TodayResponseSchema,
-  type DailyLog,
-  type DailyLogPatch,
-  type IsoDate,
-  type TodayResponse,
-} from "@/lib/domain/types";
+import { useEffect, useState } from "react";
+import { TodayResponseSchema, type DailyLog, type DailyLogPatch, type IsoDate, type TodayResponse } from "@/lib/domain/types";
 import { apiJson, isUnauthorized, useLoginRedirect } from "../apiClient";
 import CheckInCard from "../CheckInCard";
 import GuardrailBanner from "../GuardrailBanner";
 import { useLocale, useStrings } from "../LocaleProvider";
 import NoteInputBar from "../NoteInputBar";
 import { PageSkeleton } from "../Skeleton";
+import { StatusToast, useToast } from "../StatusToast";
 import SupplementChip from "../SupplementChip";
+import { useLogSaves } from "../useLogSaves";
 import DayHeader from "./DayHeader";
-import { applyPatch, emptyLog } from "./logPatch";
-
-interface PendingPatch {
-  id: number;
-  date: IsoDate;
-  patch: DailyLogPatch;
-}
-
-type Toast = { kind: "saved" | "error"; seq: number } | null;
 
 /**
  * Today — the 10-second check-in (SPEC §7).
  *
- * Optimistic saves: a tap shows at once (pending patch overlaid on the last
- * server row), then PUT /api/logs/:date runs in a serialized queue so writes
- * land in tap order. Each PUT response replaces the server row; a failure
- * drops the pending patch (the control snaps back) with a calm toast. After a
- * cycle change or a note, a queued GET /api/today reconciles header, banner
- * and log with the server.
+ * Optimistic saves via useLogSaves (serialized PUTs in tap order; failures
+ * snap back with a calm toast). After a cycle change or a note, a queued
+ * GET /api/today reconciles header, banner and log with the server.
  */
 export default function TodayView() {
   const t = useStrings();
   const { locale } = useLocale();
   const redirectToLogin = useLoginRedirect();
+  const { save: saveLog, overlay, enqueue } = useLogSaves();
+  const { toast, show: showToast } = useToast();
 
   const [requestedDate, setRequestedDate] = useState<IsoDate | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [view, setView] = useState<TodayResponse | null>(null);
   const [serverToday, setServerToday] = useState<IsoDate | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [pending, setPending] = useState<PendingPatch[]>([]);
-  const [toast, setToast] = useState<Toast>(null);
-
-  const queueRef = useRef<Promise<void>>(Promise.resolve());
-  const seqRef = useRef(0);
-  const toastTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -71,17 +50,6 @@ export default function TodayView() {
     return () => controller.abort();
   }, [requestedDate, reloadKey, redirectToLogin]);
 
-  function showToast(kind: "saved" | "error") {
-    window.clearTimeout(toastTimerRef.current);
-    seqRef.current += 1;
-    setToast({ kind, seq: seqRef.current });
-    toastTimerRef.current = window.setTimeout(() => setToast(null), kind === "error" ? 4000 : 1600);
-  }
-
-  function enqueue(task: () => Promise<void>) {
-    queueRef.current = queueRef.current.then(task, task);
-  }
-
   /** Queued GET /api/today: runs after every earlier save, so its row is current. */
   function reconcile(date: IsoDate) {
     enqueue(async () => {
@@ -98,20 +66,12 @@ export default function TodayView() {
   function save(patch: DailyLogPatch) {
     if (!view) return;
     const date = view.date;
-    seqRef.current += 1;
-    const id = seqRef.current;
-    setPending((list) => [...list, { id, date, patch }]);
-    enqueue(async () => {
-      try {
-        const { log } = await apiJson(`/api/logs/${date}`, DailyLogResponseSchema, { method: "PUT", body: patch });
+    saveLog(date, patch, {
+      onSaved: (log) => {
         setView((current) => (current && current.date === date ? { ...current, log } : current));
         showToast("saved");
-      } catch (err) {
-        if (isUnauthorized(err)) return redirectToLogin();
-        showToast("error");
-      } finally {
-        setPending((list) => list.filter((item) => item.id !== id));
-      }
+      },
+      onError: (err) => (isUnauthorized(err) ? redirectToLogin() : showToast("error")),
     });
     if (patch.cycleSignal !== undefined) reconcile(date);
   }
@@ -149,9 +109,7 @@ export default function TodayView() {
   if (!view || !serverToday) return <PageSkeleton />;
 
   const switching = requestedDate !== null && view.date !== requestedDate;
-  const log = pending
-    .filter((item) => item.date === view.date)
-    .reduce((acc, item) => applyPatch(acc, item.patch), view.log ?? emptyLog(view.date));
+  const log = overlay(view.date, view.log);
   const state = view.amenorrheaState;
 
   return (
@@ -188,22 +146,7 @@ export default function TodayView() {
         disabled={switching}
       />
 
-      <div className="pointer-events-none fixed inset-x-0 bottom-[calc(var(--spacing-nav)+env(safe-area-inset-bottom)+0.75rem)] z-40 flex justify-center px-6 print:hidden">
-        <p
-          role="status"
-          className={
-            toast
-              ? `rounded-full px-4 py-2 text-sm font-medium shadow-sm ${
-                  toast.kind === "saved"
-                    ? "bg-charcoal/90 text-white"
-                    : "border border-terracotta/50 bg-terracotta-soft text-charcoal"
-                }`
-              : "sr-only"
-          }
-        >
-          {toast ? (toast.kind === "saved" ? t.today.saved : t.today.saveError) : ""}
-        </p>
-      </div>
+      <StatusToast toast={toast} savedText={t.today.saved} errorText={t.today.saveError} />
     </div>
   );
 }

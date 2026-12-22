@@ -12,6 +12,8 @@ export class ApiRequestError extends Error {
   constructor(
     readonly status: number,
     readonly code: ApiErrorCode | "network" | "invalid_response",
+    /** The server's ApiError message, when there was one. */
+    readonly serverMessage: string | null = null,
   ) {
     super(`API request failed (${status} ${code})`);
     this.name = "ApiRequestError";
@@ -41,7 +43,9 @@ export async function apiJson<S extends z.ZodType>(
   const json: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const parsed = ApiErrorSchema.safeParse(json);
-    throw new ApiRequestError(res.status, parsed.success ? parsed.data.error.code : "internal_error");
+    throw parsed.success
+      ? new ApiRequestError(res.status, parsed.data.error.code, parsed.data.error.message)
+      : new ApiRequestError(res.status, "internal_error");
   }
   const parsed = schema.safeParse(json);
   if (!parsed.success) throw new ApiRequestError(res.status, "invalid_response");

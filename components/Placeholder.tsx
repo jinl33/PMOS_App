@@ -3,7 +3,7 @@
 import { useStrings } from "./LocaleProvider";
 import PageHeading from "./PageHeading";
 
-type Section = "timeline" | "briefs";
+type Section = "briefs";
 
 /** Temporary tab body until its screen is built (M4 build order). */
 export default function Placeholder({ section }: { section: Section }) {

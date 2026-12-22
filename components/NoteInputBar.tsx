@@ -4,6 +4,7 @@ import { useId, useState, type FormEvent } from "react";
 import {
   ParseNoteResponseSchema,
   RAW_NOTE_MAX_CHARS,
+  RAW_NOTE_STORED_MAX_CHARS,
   type DailyLog,
   type DailyLogPatch,
   type IsoDate,
@@ -13,6 +14,21 @@ import { useLocale, useStrings } from "./LocaleProvider";
 import { supplementLabel } from "./SupplementChip";
 import ToggleChip from "./ToggleChip";
 import { buildParsedChips, chipLabel, chipPatch, type ParsedChip } from "./today/parsedChips";
+
+/** Start of the server's RAW_NOTE_FULL_MESSAGE (lib/server/repo/logs.ts). */
+const NOTE_FULL_MESSAGE_PREFIX = "This day's note is full";
+
+/**
+ * True only for the "stored note is full" 400: a validation_error whose message
+ * is the server's full-note message, or whose append would overflow the stored
+ * cap. Any other 400 is a generic send error.
+ */
+function isNoteFullError(err: unknown, storedNote: string | null, note: string): boolean {
+  if (!(err instanceof ApiRequestError) || err.status !== 400 || err.code !== "validation_error") return false;
+  if (err.serverMessage?.startsWith(NOTE_FULL_MESSAGE_PREFIX)) return true;
+  const stored = storedNote?.trim() ? storedNote.length + 1 : 0;
+  return stored + note.length > RAW_NOTE_STORED_MAX_CHARS;
+}
 
 type Status = "idle" | "sending" | "parsed" | "nothing" | "fallback" | "confirmed" | "noteFull" | "error";
 
@@ -51,12 +67,13 @@ export default function NoteInputBar({
     event.preventDefault();
     if (!canSubmit) return;
     const before = currentLog;
+    const note = text.trim();
     setStatus("sending");
     setChips([]);
     try {
       const res = await apiJson("/api/parse-note", ParseNoteResponseSchema, {
         method: "POST",
-        body: { logDate: date, rawNote: text.trim(), language: locale },
+        body: { logDate: date, rawNote: note, language: locale },
       });
       onNoteSaved(res.log);
       setText("");
@@ -73,7 +90,7 @@ export default function NoteInputBar({
         return;
       }
       // Nothing was saved: keep the text where it is.
-      setStatus(err instanceof ApiRequestError && err.status === 400 ? "noteFull" : "error");
+      setStatus(isNoteFullError(err, before.rawNote, note) ? "noteFull" : "error");
     }
   }
 

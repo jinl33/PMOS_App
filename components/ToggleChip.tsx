@@ -20,7 +20,7 @@ export default function ToggleChip({
       aria-pressed={pressed}
       disabled={disabled}
       onClick={onToggle}
-      className={`inline-flex min-h-12 min-w-12 items-center gap-1.5 rounded-full border px-4 py-2 text-[0.95rem] leading-tight font-medium transition-colors disabled:opacity-60 ${
+      className={`inline-flex min-h-12 min-w-12 items-center gap-1.5 rounded-full border px-4 py-2 text-[0.95rem] leading-tight font-medium disabled:opacity-60 ${
         pressed ? "border-sage bg-sage-soft text-sage-deep" : "border-card-border bg-alabaster text-charcoal hover:border-sage/50"
       }`}
     >

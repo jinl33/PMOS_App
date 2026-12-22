@@ -69,10 +69,13 @@ export default function CheckInCard({
   log,
   onSave,
   disabled,
+  variant = "today",
 }: {
   log: DailyLog;
   onSave: (patch: DailyLogPatch) => void;
   disabled: boolean;
+  /** "day" (timeline drawer) drops the word "today" from the 한약 label. */
+  variant?: "today" | "day";
 }) {
   const t = useStrings().checkIn;
   const ids = useId();
@@ -99,7 +102,7 @@ export default function CheckInCard({
     <div className="flex flex-col gap-3">
       <Section
         labelId={hanYakId}
-        label={t.hanYakLabel}
+        label={variant === "today" ? t.hanYakLabel : t.hanYakDayLabel}
         aside={
           log.hanYakDoses === 3 ? (
             <span className="rounded-full bg-mist px-3 py-1 text-sm text-stone">{t.hanYakThree}</span>

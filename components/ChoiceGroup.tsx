@@ -25,7 +25,7 @@ export default function ChoiceGroup<V extends string | number>({
   value: V | null;
   onSelect: (value: V) => void;
   disabled?: boolean;
-  columns?: 2 | 3 | 4;
+  columns?: 1 | 2 | 3 | 4;
 }) {
   const refs = useRef<Array<HTMLButtonElement | null>>([]);
   const checkedIndex = options.findIndex((option) => option.value === value);
@@ -41,7 +41,7 @@ export default function ChoiceGroup<V extends string | number>({
     if (options[next].value !== value) onSelect(options[next].value);
   }
 
-  const grid = columns === 2 ? "grid-cols-2" : columns === 4 ? "grid-cols-4" : "grid-cols-3";
+  const grid = { 1: "grid-cols-1", 2: "grid-cols-2", 3: "grid-cols-3", 4: "grid-cols-4" }[columns];
 
   return (
     <div role="radiogroup" aria-labelledby={labelledBy} onKeyDown={onKeyDown} className={`grid ${grid} gap-2`}>
@@ -61,7 +61,7 @@ export default function ChoiceGroup<V extends string | number>({
             onClick={() => {
               if (!checked) onSelect(option.value);
             }}
-            className={`min-h-14 min-w-12 rounded-2xl border px-2 py-2 text-[0.95rem] leading-tight font-medium transition-colors disabled:opacity-60 ${
+            className={`min-h-14 min-w-12 rounded-2xl border px-2 py-2 text-[0.95rem] leading-tight font-medium disabled:opacity-60 ${
               checked
                 ? "border-sage bg-sage text-white"
                 : "border-card-border bg-alabaster text-charcoal hover:border-sage/50"
