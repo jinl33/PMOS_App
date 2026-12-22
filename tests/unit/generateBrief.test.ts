@@ -772,7 +772,7 @@ describe("renderClinicHeaderMd", () => {
       expect(en).not.toContain("> ");
       expect(en).not.toContain("uterine lining");
       expect(renderClinicHeaderMd(VARIANTS.soft_info, kind, "ko", 30)).toContain(
-        "참고: 자연 생리 없이 80일째로, 90일에 가까워지고 있어요. 참고용 안내예요.",
+        "참고: 자연 생리 없이 80일이 지났어요. 90일에 가까워지고 있어요. 참고용 안내예요.",
       );
     }
   });

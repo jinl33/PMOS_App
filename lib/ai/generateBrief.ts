@@ -660,7 +660,7 @@ const HEADER_TEXT: Record<Language, HeaderText> = {
     },
     nudge: (n) =>
       `자연 생리 없이 ${n}일이 지났어요. 지금의 한약 치료를 이어 가면서, 의학 가이드라인은 산부인과에서 간단한 자궁내막 확인을 받아 보시길 권해요.`,
-    softInfo: (n) => `자연 생리 없이 ${n}일째로, 90일에 가까워지고 있어요. 참고용 안내예요.`,
+    softInfo: (n) => `자연 생리 없이 ${n}일이 지났어요. 90일에 가까워지고 있어요. 참고용 안내예요.`,
     notePrefix: "참고: ",
     currentBatchRow: "현재 한약 차수",
     currentBatch: (label, from) => `${label} · ${from}부터`,
