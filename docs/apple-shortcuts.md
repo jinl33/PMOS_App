@@ -10,6 +10,8 @@ Three routes accept the Shortcut bearer token instead of the browser session coo
 
 The token works on these three routes only. Every other route answers 401 to a bearer request.
 
+**Adding a note:** use `POST /api/parse-note`. It appends to the day's note. `PUT /api/logs/YYYY-MM-DD` with `"rawNote"` REPLACES the whole day note, including notes added earlier through parse-note or the app. Leave `rawNote` out of PUT Shortcuts unless you mean to overwrite it.
+
 ## Server side
 
 1. Set `SHORTCUT_API_TOKEN` in the deployment environment (at least 32 characters; generate with `openssl rand -hex 32`). Never commit it.

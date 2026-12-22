@@ -10,7 +10,9 @@
  * 1 + "저녁 한약도 먹음" → { count 1, additional } → merged 2.
  *
  * weekly_brief / clinic_brief: `{ narrative }`, a calm 3-sentence template
- * built from the payload's (sanitized) stats that passes guardNarrative.
+ * built from the payload's (sanitized) stats that passes guardNarrative with
+ * the payload's allowance: it states only daysLogged / totalDaysInWindow and
+ * never mentions cycle topics, dates or intake advice.
  *
  * Unknown tasks or malformed payloads yield `{}`, which fails schema
  * validation (invalid_output), as a confused real model would.

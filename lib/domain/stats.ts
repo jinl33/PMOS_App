@@ -159,14 +159,15 @@ function supplementDays(chronologicalLogs: ReadonlyArray<DailyLog>): WindowStats
 
 /**
  * Exact pill discontinuation date (SPEC §5.3): the latest endedAt among
- * isBaselinePillStop regimens with startedAt <= dateTo and endedAt <= dateTo.
+ * isBaselinePillStop regimens with endedAt <= dateTo — the same candidate rule
+ * as the pill_stop anchor in computeAmenorrheaState (startedAt is not checked).
  * Uses ALL regimens, so a stop before dateFrom (or one that lost the anchor to
  * a later bleed) is still reported. null when none qualifies.
  */
 function latestPillStopDate(regimens: ReadonlyArray<Regimen>, dateTo: IsoDate): IsoDate | null {
   let latest: IsoDate | null = null;
   for (const r of regimens) {
-    if (r.isBaselinePillStop && r.startedAt <= dateTo && r.endedAt !== null && r.endedAt <= dateTo) {
+    if (r.isBaselinePillStop && r.endedAt !== null && r.endedAt <= dateTo) {
       latest = maxIsoDate(latest, r.endedAt);
     }
   }

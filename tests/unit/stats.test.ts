@@ -1061,10 +1061,18 @@ describe("computeWindowStats: pillStopDate (SPEC §5.3)", () => {
     expect(stopDate([...regimens].reverse())).toBe("2026-11-30");
   });
 
-  it("ignores stops after dateTo and pills started after dateTo; a stop on dateTo counts", () => {
+  it("ignores stops after dateTo; a stop on dateTo counts", () => {
     expect(stopDate([pill({ endedAt: "2026-12-22" })])).toBeNull();
     expect(stopDate([pill({ endedAt: "2026-12-25" }), pill({ endedAt: "2026-10-01" })])).toBe("2026-10-01");
-    expect(stopDate([pill({ startedAt: "2026-12-22", endedAt: "2026-12-20" })])).toBeNull();
     expect(stopDate([pill({ endedAt: D_TO })])).toBe(D_TO);
+  });
+
+  // Reviewer NIT 3 (intended change): same candidate rule as the pill_stop anchor
+  // (amenorrhea.ts): only endedAt <= dateTo matters, startedAt is not checked.
+  it("matches the anchor rule: a stop <= dateTo counts even if startedAt is later (invalid row)", () => {
+    const regimens = [pill({ startedAt: "2026-12-22", endedAt: "2026-12-20" })];
+    expect(stopDate(regimens)).toBe("2026-12-20");
+    const s = run({ dateFrom: D_FROM, dateTo: D_TO, logs: [], regimens });
+    expect(s).toMatchObject({ anchorType: "pill_stop", anchorDate: "2026-12-20", pillStopDate: "2026-12-20" });
   });
 });

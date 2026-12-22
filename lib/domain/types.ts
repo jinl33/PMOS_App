@@ -325,7 +325,7 @@ export const WindowStatsSchema = z.object({
   countSuppressedReason: CountSuppressedReasonSchema.nullable(),
   /**
    * Exact pill discontinuation date (SPEC §5.3): the latest ended_at of an
-   * is_baseline_pill_stop regimen with started_at <= dateTo and ended_at <= dateTo,
+   * is_baseline_pill_stop regimen with ended_at <= dateTo (same rule as the anchor candidate),
    * even when it precedes dateFrom or another anchor wins. null when none exists
    * (or the only pill regimen is still active as of dateTo). The default keeps
    * computed_stats rows stored before this field parseable.
