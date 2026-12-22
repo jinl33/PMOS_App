@@ -129,6 +129,7 @@ describe("POST /api/briefs/weekly", () => {
     const { brief } = await ok(res);
     expect(brief.dateTo).toBe(todayInTimeZone("Asia/Seoul"));
     expect(brief.language).toBe("ko");
+    expect(brief.modelUsed).toBe(MOCK_MODEL_USED);
   });
 
   it("cache hit returns the identical brief (same id, content, createdAt) without a provider call", async () => {
@@ -268,6 +269,7 @@ describe("POST /api/briefs/weekly", () => {
     const ko = await ok(weekly({ dateTo: DAY, language: "ko" }));
     expect(ko.cached).toBe(false);
     expect(ko.brief.language).toBe("ko");
+    expect(ko.brief.modelUsed).toBe(MOCK_MODEL_USED);
     expect((await ok(weekly({ dateTo: DAY, language: "en" }))).cached).toBe(true);
     expect((await ok(weekly({ dateTo: DAY, language: "ko" }))).cached).toBe(true);
   });

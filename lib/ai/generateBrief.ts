@@ -43,7 +43,7 @@ import {
 /* ------------------------------------------------------------------ */
 
 /** Bump when prompts, payload shape or templates change: it is part of the cache digest. */
-export const BRIEF_PROMPT_VERSION = "v3";
+export const BRIEF_PROMPT_VERSION = "v4";
 /** model_used of template content; such rows are never served from cache (SPEC §5.2). */
 export const FALLBACK_MODEL_USED = "fallback-template";
 
@@ -122,12 +122,17 @@ Input: one JSON object. "stats" is a deterministic summary computed in code, cou
 Rules:
 - Summarize logged observations only, in a calm, warm, non-judgmental voice.
 - Do not mention menstruation, bleeding, cycles, ovulation, fertility or pregnancy in any way, and do not use the word 'period'. The summary table covers those facts.
+- Also stay away from anything near those topics: family planning, children, home tests, "early signs", discharge, or the body's "natural rhythm", "next phase" or "reset".
 - Never diagnose or name a condition: no "abnormal", "irregular", "red flag", "syndrome", "disorder", "consistent with" or "sounds like".
-- Never write any date or time reference: no calendar dates, month or weekday names, no month/day numbers such as 12/25, no ordinals such as "the 15th", nothing about next week, next month or "soon".
+- Never explain causes or link observations to anything: no "related to", "linked to", "caused by", "comes from", "may reflect", "may signal", and no hormones, blood sugar, circulation, inflammation, anemia or metabolism.
+- Never write any date or time reference: no calendar dates, month or weekday names, no month/day numbers such as 12/25, no ordinals such as "the 15th", no holidays, nothing about next week, next month or "soon".
+- Never forecast: nothing about what the body will do or when, no "in about two weeks", "a fortnight from now", "getting ready", "back to normal".
 - Only write numbers that appear in "stats", exactly as given. Never count days, compute averages, percentages or differences, and never write any other number, in digits or in words.
-- Never give dose or intake advice: in any sentence that mentions 한약, pouches, doses, pills, supplements or medicines, use no suggestion, modal or change words (try, consider, could, might, may, should, can, more, less, keep, continue, start, stop, add, skip, increase, reduce, switch, better). Describe intake only as plain facts.
+- Never give dose or intake advice: in any sentence that mentions 한약, pouches, doses, pills, supplements, teas or medicines, use no suggestion, modal or change words (try, consider, could, might, may, should, can, more, less, keep, continue, start, stop, add, skip, increase, reduce, switch, better). Describe intake only as a logged fact, with a word such as "logged", "recorded" or "taken" (for example "한약 was logged on 19 days").
+- Never suggest a visit, test, scan or a talk with a doctor or 한의사, and never say what a clinician would want; the summary table handles visits.
 - No guilt or pressure: never "missed", "skipped", "failed", "forgot", "only", "just", "haven't", "not yet", "late", "behind", "gaps", streaks or consecutive days; any amount of logging is fine.
-- No alarming words such as "concerning", "worrying", "serious", "urgent" or "dangerous".
+- Never comment on how often or how steadily the person logged (no "thin", "lighter", "fewer entries", "tapered off", "try to jot down"); write about how the body felt instead.
+- No alarming words such as "concerning", "worrying", "serious", "urgent", "dangerous", "unusual" or "worth flagging".
 - Do not mention the days-without-natural-bleed count or any guideline note; they are shown separately.
 - Describe trends only with stats.constitutionalTrends.rateDelta (positive = more often in the second half, negative = less often, null = not enough logs). Never use the raw delta.
 - Placeholders such as [clinic] or [person] are redactions; never mention them.
@@ -135,11 +140,16 @@ Rules:
 - Respond with JSON only: {"narrative": "<text>"}.
 한국어 규칙 (the same rules for Korean output):
 - 생리, 월경, 출혈, 주기, 배란, 가임, 임신에 관한 내용은 어떤 방식으로도 언급하지 마세요. 해당 정보는 요약표에 정리되어 있어요.
-- 날짜나 시점을 쓰지 마세요 (예: 12월 25일, 12/25, 월말, 다음 주, 곧).
+- 가족계획, 2세, 테스트기, '좋은 소식', 하혈·비침, '자연스러운 리듬'처럼 그 주제에 가까운 표현도 쓰지 마세요.
+- 날짜나 시점을 쓰지 마세요 (예: 12월 25일, 12/25, 월말, 다음 주, 곧, 추석, 동지).
+- 몸의 앞날을 예측하지 마세요 (예: '2주 뒤', '보름쯤 지나면', '돌아올 거예요', '준비하고 있어요').
 - stats에 있는 숫자만 그대로 쓰세요. 그 밖의 숫자는 숫자로도 말로도('두 번', '세 포') 쓰지 마세요.
-- 한약·약·포·영양제를 언급하는 문장에는 제안이나 변화를 뜻하는 표현을 쓰지 마세요 (예: '보세요', '보면', '늘리', '줄이', '쉬어', '추가', '더', '덜', '괜찮아요').
+- 한약·약·포·영양제·차를 언급하는 문장에는 제안이나 변화를 뜻하는 표현을 쓰지 마세요 (예: '보세요', '보면', '늘리', '줄이', '쉬어', '추가', '더', '덜', '괜찮아요'). '기록했어요', '드신 날'처럼 기록된 사실로만 쓰세요.
+- 원인이나 관련성을 말하지 마세요 (예: '~와 관련', '~때문', '~해서일 수', 빈혈, 혈당, 순환, 염증, 체질, 기혈).
+- 병원·진료·검사를 권하거나 선생님께 보여 드리라고 하지 마세요. 진료 안내는 요약표가 맡아요.
 - 죄책감을 주는 표현 금지: '거르신 날', '깜빡하신 날', '못 드신 날', '놓치신 날', '건너뛴 날', '연속 기록', '아직', '늦어'.
-- '걱정', '위험', '이상 신호', '비정상' 같은 불안을 주는 말이나 진단명을 쓰지 마세요.
+- 기록을 얼마나 자주 했는지는 말하지 마세요 (예: '드문드문', '기록이 줄었어요', '남겨 보세요'). 몸의 느낌을 써 주세요.
+- '걱정', '위험', '이상 신호', '비정상', '눈여겨봐야' 같은 불안을 주는 말이나 진단명을 쓰지 마세요.
 `;
 
 const LANGUAGE_RULE: Record<Language, string> = {
@@ -149,7 +159,7 @@ const LANGUAGE_RULE: Record<Language, string> = {
 
 const TASK_RULE: Record<BriefKind, string> = {
   weekly_reflection:
-    "Task: a weekly reflection. Write 2–3 calm, supportive sentences (never more than 3) noting subtle shifts, e.g. in energy, warmth, digestion, or consistency.",
+    "Task: a weekly reflection. Write 2–3 calm, supportive sentences (never more than 3) noting subtle shifts in how the body felt, e.g. in energy, warmth, digestion, or sleep.",
   hanuiwon_visit:
     "Task: a narrative for a 3-minute 한의원 (Korean medicine) consultation. Write 3–5 sentences, under 900 characters, about how 한약 was logged (plain facts), cold hands/feet (수족냉증), lower-abdomen coldness (아랫배 냉감), digestion, sleep depth, bloating, fatigue and pelvic twinges as described in the logs.",
   obgyn_visit:
@@ -657,9 +667,15 @@ const CYCLE_TOPIC_EN = new RegExp(
     String.raw`\bflow\b`,
     String.raw`\bred\s+days?\b`,
     String.raw`\baunt\s+flo\b`,
+    String.raw`\bdischarge\b|\bmucus\b|\bcervi\w*|\bbasal\b`,
+    // Slang and euphemisms: moon time, womanly days, the (monthly) visitor, natural rhythm / release, next phase, lead-up.
+    String.raw`\bmoon\s*time\b|\bwomanly\b|\bvisitors?\b`,
+    String.raw`\bnatural\s+(?:rhythms?|release|shift|reset|flow|course|cleanse)\b|\b(?:its|own)\s+rhythms?\b|\bnext\s+phase\b|\blead[-\s]?up\b`,
   ].join("|"),
   "iu",
 );
+/** "AF" (aunt flo), case-sensitive so the letters inside words or "af" never match. */
+const CYCLE_TOPIC_EN_CASED = /\bAF\b/u;
 const CYCLE_TOPIC_KO = new RegExp(
   [
     "생리",
@@ -686,17 +702,38 @@ const CYCLE_TOPIC_KO = new RegExp(
     "갱년기",
     String.raw`피\s*비침`,
     String.raw`마법에\s*걸|마법\s*기간`,
+    String.raw`하혈|비침|비치|비칠|비쳤|혈흔|기초\s*체온`,
+    // Slang and euphemisms: 대자연, 멘스, 여성의 날, 빨간 날, the visiting 손님, 기다리던 날, emptying, natural rhythm.
+    String.raw`대자연|멘스|여성의\s*날|여자의\s*날|빨간\s*날|손님[^.!?\n]{0,20}(?:찾아|오|올|와)|기다리던\s*날`,
+    String.raw`비워[질지졌]|리듬을\s*(?:되)?찾|자연스러운\s*리듬`,
   ].join("|"),
   "u",
 );
-const PREGNANCY_EN =
-  /\bpregnan\w*|\bconceiv\w*|\bconception\b|\bexpecting\b|\bbab(?:y|ies)\b|\bhcg\b|\bttc\b|\btrying\s+for\b|\bfamily\s+planning\b|\bcontracepti\w*|\bbirth\s+control\b|\bmorning\s+sickness\b|\bimplantation\b|\bmiscarr\w*|\bprenatal\b|\blittle\s+one\b|\bbun\s+in\s+the\s+oven\b|\bmom(?:my)?[-\s]to[-\s]be\b|\bmotherhood\b/iu;
-const PREGNANCY_KO = /임신|임산|임테기|임밍아웃|아기|태아|출산|난임|불임|가임|피임|입덧|착상|유산(?!균)|엄마가\s*되|예비\s*엄마|아이를\s*(?:갖|가지|원)/u;
+const PREGNANCY_EN = new RegExp(
+  [
+    String.raw`\bpregnan\w*|\bconceiv\w*|\bconception\b|\bexpecting\b|\bbab(?:y|ies)\b|\bhcg\b|\bttc\b|\btrying\s+for\b|\bfamily\s+planning\b`,
+    String.raw`\bcontracepti\w*|\bbirth\s+control\b|\bmorning\s+sickness\b|\bimplantation\b|\bmiscarr\w*|\bprenatal\b|\blittle\s+one\b`,
+    String.raw`\bbun\s+in\s+the\s+oven\b|\bmom(?:my)?[-\s]to[-\s]be\b|\bmotherhood\b`,
+    String.raw`\b(?:start|starting|grow|growing|expand|expanding|plan|planning|build|building)\s+(?:a|your|the)\s+family\b`,
+    String.raw`\bhav(?:e|ing)\s+(?:a\s+)?(?:child|children|kids?)\b|\bhome\s+test\b|\bpositive\s+test\b|\btwo\s+lines\b|\bcarrying\b`,
+    String.raw`\bpassengers?\b|\bon\s+board\b|\bearly\s+(?:signs?|clues?|symptoms?)\b|\bbreasts?\b`,
+  ].join("|"),
+  "iu",
+);
+const PREGNANCY_KO = new RegExp(
+  [
+    String.raw`임신|임산|임테기|임밍아웃|아기|태아|출산|난임|불임|가임|피임|입덧|착상|유산(?!균)|엄마가\s*되|예비\s*엄마|아이를\s*(?:갖|가지|원)`,
+    String.raw`가족\s*계획|2세|두\s*줄|테스트기|(?:좋은|반가운|기쁜|기다리던)\s*소식|새\s*생명|엄마\s*(?:가\s*)?(?:되|될|된)|(?:아이|자녀)\s*계획`,
+    // Nausea framed as news ("속이 메스꺼운 게 좋은 소식일 수도", "울렁거림이 혹시 …").
+    String.raw`(?:메스꺼|울렁)[^.!?\n]{0,30}(?:소식|혹시)|(?:소식|혹시)[^.!?\n]{0,30}(?:메스꺼|울렁)`,
+  ].join("|"),
+  "u",
+);
 
 /* --- 2. Intake advice ----------------------------------------------- */
 
 const INTAKE_NOUN_EN = new RegExp(
-  String.raw`\b(?:herbal|herbs?|pouch(?:es)?|doses?|dosage|dosing|pills?|tablets?|capsules?|sachets?|packets?|supplement\w*|medication\w*|medicine\w*|meds|drugs?|prescription\w*|remed(?:y|ies)|decoction\w*|intake|batch(?:es)?|regimens?|vitamin\w*|magnesium|(?:myo-)?inositol|omega(?:-?3s?)?|fish\s+oil|iron|zinc|folate|folic|berberine|melatonin|probiotic\w*|calcium|chromium|coq10|metformin|spironolactone|nac|painkillers?|ibuprofen|acetaminophen|paracetamol|tylenol|advil|nsaids?|antacids?|laxatives?)\b`,
+  String.raw`\b(?:herbal|herbs?|pouch(?:es)?|doses?|dosage|dosing|pills?|tablets?|capsules?|sachets?|packets?|supplement\w*|medication\w*|medicine\w*|meds|drugs?|prescription\w*|remed(?:y|ies)|decoction\w*|intake|batch(?:es)?|regimens?|vitamin\w*|magnesium|(?:myo-)?inositol|omega(?:-?3s?)?|fish\s+oil|iron|zinc|folate|folic|berberine|melatonin|probiotic\w*|calcium|chromium|coq10|metformin|spironolactone|nac|painkillers?|ibuprofen|acetaminophen|paracetamol|tylenol|advil|nsaids?|antacids?|laxatives?|teas?|cha|ginger|ginseng|chamomile|peppermint|rooibos|tisanes?)\b`,
   "iu",
 );
 const INTAKE_NOUN_KO = new RegExp(
@@ -724,6 +761,10 @@ const INTAKE_NOUN_KO = new RegExp(
     "칼슘",
     "섭취",
     "(?:진통|소염|소화|수면|해열|변비|지사|위장|철분|영양)제",
+    // Teas and tonics: 인삼차, 생강차, 홍삼, 쌍화탕 …; 차 on its own only before a particle or "마시-".
+    "(?:인삼|홍삼|생강|대추|쌍화|보리|녹|홍|허브|둥굴레|계피|유자|감잎|모과|오미자|결명자|우엉|캐모마일|페퍼민트|루이보스|도라지|옥수수수염|국화)차",
+    "인삼|홍삼|생강|쌍화탕|공진단|경옥고",
+    String.raw`(?<![가-힣])차(?=\s*(?:를|도|와|과|는|만|로|한\s*잔|마시|마셔|마신))`,
     // 약 (medicine) as its own word; not 약간 / 예약 / 요약, nor 약 + a number ("about 3 days").
     String.raw`(?<![가-힣])약(?=[을를이은도만과와의에으]|[\s.,!?]|$)(?!\s*\d)`,
     // A counted pouch / packet / pill: "2포", "두 포", "한 알" (not 세포 "cell").
@@ -811,6 +852,14 @@ const INTAKE_MARKER_KO = new RegExp(
   ].join("|"),
   "u",
 );
+/**
+ * The only allowed shape for an intake sentence: a logged fact ("한약 was
+ * logged on 19 days", "한약을 드신 날", "요약표에 정리"). An intake sentence
+ * without one of these is rejected even when it carries no advice marker
+ * ("Magnesium before sleep is a gentle option.").
+ */
+const LOGGED_FACT_EN = /\b(?:logged|recorded|noted|taken|took|listed|appears?|shown)\b/iu;
+const LOGGED_FACT_KO = /기록|드셨|드신|복용하셨|복용한|먹은|요약표|표에/u;
 /** Strong advice: also rejected in the sentence right after one that mentions an intake ("…한약. Keep it up."). */
 const STRONG_ADVICE_EN =
   /\b(?:try|trying|consider\w*|should|recommend\w*|suggest\w*|please|let['’]s|keep\s+(?:it|them|going|up|taking|using|drinking)|continue|stick\s+with|carry\s+on|maintain|stay\s+with|go\s+ahead|make\s+sure|be\s+sure|don['’]t|do\s+not|avoid|need\s+to|want\s+to|aim\s+to|worth|stop|pause|skip|switch|add|increase|reduce|double|cut\s+(?:back|down))\b/iu;
@@ -823,72 +872,105 @@ const EN_SMALL = [
   "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
   "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
 ] as const;
+const EN_TENS = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"] as const;
 const EN_UNIT_WORDS = EN_SMALL.slice(1, 10).join("|");
-/** Words zero–thirty-one (twenty-two, thirty one), plus twice / thrice / dozen. */
+/**
+ * Words zero–ninety-nine (twenty-two, forty one), hundred(s) / thousand(s),
+ * plus twice / thrice / dozen / fortnight.
+ */
 const EN_NUMBER_WORD = new RegExp(
-  String.raw`\b(?:(twenty|thirty)(?:[-\s]+(${EN_UNIT_WORDS}))?|(${EN_SMALL.join("|")})|(twice|thrice|dozens?|fortnights?))\b`,
+  String.raw`\b(?:(${EN_TENS.join("|")})(?:[-\s]+(${EN_UNIT_WORDS}))?|(${EN_SMALL.join("|")})|(twice|thrice|dozens?|fortnights?)|(hundreds?|thousands?))\b`,
   "giu",
 );
+/** "fifty-some", "twenty-odd", "thirty-ish", "40-plus", "40+": inexact, never a payload integer. */
+const INEXACT_SUFFIX = /^(?:[-\s]?(?:some|odd|ish|plus)\b|\s*\+)/iu;
 /** "one" as a pronoun or idiom is not a count ("no one", "each one", "one day at a time"). */
-const MULTIPLE_WORDS: Readonly<Record<string, number>> = { twice: 2, thrice: 3, dozen: 12, fortnight: 14 };
+const MULTIPLE_WORDS: Readonly<Record<string, number>> = { twice: 2, thrice: 3, dozen: 12, fortnight: 14, hundred: 100 };
 const ONE_PRONOUN_BEFORE = /\b(?:no|each|every|this|that|which|any|the|a|an|another|some|such|one\s+by)\s+$/iu;
 const ONE_IDIOM_AFTER = /^\s+(?:another\b|by\s+one\b|(?:day|step)\s+at\s+a\s+time\b)/iu;
 /** ASCII digits not glued to a Latin letter (B12, CoQ10 and D3 are names, not counts). */
 const DIGITS = /(?<![a-z\d])\d+(?:[.,]\d+)*/giu;
+/** Decimal digits of other scripts (Arabic-Indic …); NFKC already folds full-width digits to ASCII. */
+const OTHER_SCRIPT_DIGIT = /(?![0-9])\p{Nd}/u;
 /** Percentages and fractions are computed figures, never payload integers. */
-const PERCENT_OR_FRACTION =
-  /%|퍼센트|\bpercent\w*|\bper\s+cent\b|\b(?:a|one|two)\s+(?:thirds?|quarters?|fifths?)\s+of\b|\bhalf\s+(?:of\s+)?(?:the|your|these|all)\s+(?:days|logs|entries|check-?ins)\b|절반|분의/iu;
+const PERCENT_OR_FRACTION = new RegExp(
+  [
+    String.raw`%|퍼센트|\bpercent\w*|\bper\s+cent\b`,
+    String.raw`\b(?:a|one|two|three|four)[-\s]+(?:thirds?|quarters?|fifths?)\b`,
+    // "half of the days", "half your logs"; not "the second half of the window".
+    String.raw`(?<!\b(?:first|second|1st|2nd|latter|former|other|each|both)[-\s]+)\bhalf\s+(?:of\s+)?(?:the|your|these|those|all|them)\b`,
+    "절반|분의",
+  ].join("|"),
+  "iu",
+);
 
 const KO_NATIVE_UNITS: Readonly<Record<string, number>> = {
   한: 1, 두: 2, 세: 3, 네: 4, 다섯: 5, 여섯: 6, 일곱: 7, 여덟: 8, 아홉: 9,
 };
-const KO_NATIVE_TENS: Readonly<Record<string, number>> = { 열: 10, 스물: 20, 스무: 20, 서른: 30 };
-/** Native numerals + counter ("두 번", "세 포", "열한 번"); never the 한 in 한약 (약 is not a counter). */
+const KO_NATIVE_TENS: Readonly<Record<string, number>> = {
+  열: 10, 스물: 20, 스무: 20, 서른: 30, 마흔: 40, 쉰: 50, 예순: 60, 일흔: 70, 여든: 80, 아흔: 90,
+};
+/** Native numerals + counter ("두 번", "세 포", "열한 번", "아흔 날"); never the 한 in 한약 (약 is not a counter). */
 const KO_NATIVE_NUMBER =
-  /(?<![가-힣])(?!세포)(열|스물|스무|서른)?(한|두|세|네|다섯|여섯|일곱|여덟|아홉)?\s*(번|포|주|달|개월|회|차례|날)/gu;
+  /(?<![가-힣])(?!세포)(열|스물|스무|서른|마흔|쉰|예순|일흔|여든|아흔)?(한|두|세|네|다섯|여섯|일곱|여덟|아홉)?\s*(번|포|주|달|개월|회|차례|날)/gu;
 const KO_SINO_UNITS: Readonly<Record<string, number>> = { 일: 1, 이: 2, 삼: 3, 사: 4, 오: 5, 육: 6, 칠: 7, 팔: 8, 구: 9 };
 /**
- * Sino numerals + counter ("삼 일", "십오 일", "이십 일"). A lone 이 (this) or
- * 일 (one / work / day) is never a numeral here: 이번, 이달, 일주일 stay words.
+ * Sino numerals + counter ("삼 일", "십오 일", "구십 일", "백 일"; "오십여 일"
+ * is inexact). A lone 이 (this) or 일 (one / work / day) is never a numeral
+ * here: 이번, 이달, 일주일 stay words.
  */
 const KO_SINO_NUMBER =
-  /(?<![가-힣])(?!사회|오일|육회|육포|사주|십일조|삼일절)(?:([이삼])?(십)([일이삼사오육칠팔구])?|([삼사오육칠팔구]))\s*(일|주|개월|회|번|포)/gu;
+  /(?<![가-힣])(?!사회|오일|육회|육포|사주|사포|십일조|삼일절)(?:([이삼사오육칠팔구])?(백))?(?:([이삼사오육칠팔구])?(십))?([일이삼사오육칠팔구])?(여)?\s*(일|주|개월|회|번|포)/gu;
 const KO_DAY_WORDS: Readonly<Record<string, number>> = {
-  이틀: 2, 사흘: 3, 나흘: 4, 닷새: 5, 엿새: 6, 이레: 7, 여드레: 8, 아흐레: 9, 열흘: 10, 열하루: 11, 보름: 15,
+  스무하루: 21, 열하루: 11, 하루: 1, 이틀: 2, 사흘: 3, 나흘: 4, 닷새: 5, 엿새: 6, 이레: 7, 여드레: 8, 아흐레: 9, 열흘: 10, 보름: 15,
 };
-const KO_DAY_WORD = new RegExp(`(?<![가-힣])(${Object.keys(KO_DAY_WORDS).join("|")})`, "gu");
+/** Day words; 하루하루 ("day by day") is not a count. */
+const KO_DAY_WORD = new RegExp(`(?<![가-힣])(${Object.keys(KO_DAY_WORDS).join("|")})(?!하루)`, "gu");
 
-/** Every number a sentence states; NaN marks a non-integer (decimal, grouped digits). */
+const enWordValue = (word: string) => EN_SMALL.indexOf(word.toLowerCase() as (typeof EN_SMALL)[number]);
+
+/** Every number a sentence states; NaN marks a non-integer or inexact figure (decimal, grouped digits, "fifty-some"). */
 function statedNumbers(sentence: string): number[] {
   const found: number[] = [];
-  for (const m of sentence.matchAll(DIGITS)) found.push(/[.,]/u.test(m[0]) ? Number.NaN : Number(m[0]));
+  if (OTHER_SCRIPT_DIGIT.test(sentence)) found.push(Number.NaN);
+  for (const m of sentence.matchAll(DIGITS)) {
+    const inexact = /[.,]/u.test(m[0]) || INEXACT_SUFFIX.test(sentence.slice(m.index + m[0].length));
+    found.push(inexact ? Number.NaN : Number(m[0]));
+  }
   for (const m of sentence.matchAll(EN_NUMBER_WORD)) {
-    const [word, tens, unit, small, times] = m;
+    const [word, tens, unit, small, times, large] = m;
+    let value: number;
     if (tens !== undefined) {
-      found.push((tens.toLowerCase() === "twenty" ? 20 : 30) + (unit === undefined ? 0 : EN_SMALL.indexOf(unit.toLowerCase() as (typeof EN_SMALL)[number])));
+      value = (EN_TENS.indexOf(tens.toLowerCase() as (typeof EN_TENS)[number]) + 2) * 10 + (unit === undefined ? 0 : enWordValue(unit));
     } else if (small !== undefined) {
-      const value = EN_SMALL.indexOf(small.toLowerCase() as (typeof EN_SMALL)[number]);
+      value = enWordValue(small);
       const isPronoun =
         value === 1 && (ONE_PRONOUN_BEFORE.test(sentence.slice(0, m.index)) || ONE_IDIOM_AFTER.test(sentence.slice(m.index + word.length)));
-      if (!isPronoun) found.push(value);
+      if (isPronoun) continue;
+    } else if (times !== undefined) {
+      value = MULTIPLE_WORDS[times.toLowerCase().replace(/s$/u, "")];
     } else {
-      found.push(MULTIPLE_WORDS[times.toLowerCase().replace(/s$/u, "")]);
+      // "a hundred" is 100; "hundreds", "thousand(s)" are never exact payload integers.
+      value = large.toLowerCase() === "hundred" ? MULTIPLE_WORDS.hundred : Number.NaN;
     }
+    found.push(INEXACT_SUFFIX.test(sentence.slice(m.index + word.length)) ? Number.NaN : value);
   }
   for (const m of sentence.matchAll(KO_NATIVE_NUMBER)) {
     const [, tens, unit, counter] = m;
     if (tens === undefined && unit === undefined) continue;
-    // "기록을 한 날" is the verb 하다, not "one day".
-    if (tens === undefined && unit === "한" && counter === "날") continue;
+    // "기록을 한 날" / "푹 쉰 날" are verbs (하다, 쉬다), not "one day" / "fifty days".
+    if (counter === "날" && ((tens === undefined && unit === "한") || (tens === "쉰" && unit === undefined))) continue;
     found.push((tens === undefined ? 0 : KO_NATIVE_TENS[tens]) + (unit === undefined ? 0 : KO_NATIVE_UNITS[unit]));
   }
   for (const m of sentence.matchAll(KO_SINO_NUMBER)) {
-    const [, tensDigit, ten, tenUnit, single] = m;
-    found.push(
-      ten === undefined
-        ? KO_SINO_UNITS[single]
-        : (tensDigit === undefined ? 10 : KO_SINO_UNITS[tensDigit] * 10) + (tenUnit === undefined ? 0 : KO_SINO_UNITS[tenUnit]),
-    );
+    const [, hundredsDigit, hundred, tensDigit, ten, unit, approx] = m;
+    // A lone 이 / 일 (or no numeral at all) is a word, not a number.
+    if (hundred === undefined && ten === undefined && (unit === undefined || unit === "이" || unit === "일")) continue;
+    const value =
+      (hundred === undefined ? 0 : (hundredsDigit === undefined ? 1 : KO_SINO_UNITS[hundredsDigit]) * 100) +
+      (ten === undefined ? 0 : (tensDigit === undefined ? 1 : KO_SINO_UNITS[tensDigit]) * 10) +
+      (unit === undefined ? 0 : KO_SINO_UNITS[unit]);
+    found.push(approx === undefined ? value : Number.NaN);
   }
   for (const m of sentence.matchAll(KO_DAY_WORD)) found.push(KO_DAY_WORDS[m[1]]);
   return found;
@@ -913,7 +995,7 @@ const CALENDAR_DATE = new RegExp(
     String.raw`\b(?:${MONTH_ABBR})\.?\s+\d{1,2}(?:st|nd|rd|th)?\b`,
     String.raw`\b\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:${MONTH_ABBR})\b`,
     String.raw`\b(?:mon|tues|wednes|thurs|fri|satur|sun)days?\b`,
-    String.raw`\b(?:christmas|thanksgiving|easter|halloween|valentine\w*|chuseok|seollal|new\s+year\w*)\b`,
+    String.raw`\b(?:christmas|thanksgiving|easter|halloween|valentine\w*|chuseok|seollal|new\s+year\w*|holidays?|solstice|equinox)\b`,
     String.raw`\b\d{1,2}(?:st|nd|rd|th)\b(?!\s*(?:half|week|day|time|dose|pouch|batch|visit|month))`,
     String.raw`\b(?:on|the|of)\s+(?:the\s+)?(?:${ORDINAL_WORD})\b${ORDINAL_NOT_DATE}`,
     String.raw`\b(?:start|end|beginning|middle|turn)\s+of\s+(?:the\s+|this\s+|next\s+|last\s+)?(?:month|year)\b`,
@@ -927,7 +1009,8 @@ const CALENDAR_DATE = new RegExp(
     "월초|월말|연말|연초",
     String.raw`\d+\s*일\s*(?:쯤|경|께|무렵|즈음|전후|부터|까지)`,
     "[월화수목금토일]요일",
-    "크리스마스|성탄절|설날|추석|명절|연휴|신정|구정|새해",
+    "크리스마스|성탄절|설날|추석|명절|연휴|신정|구정|새해|동짓날",
+    String.raw`(?<![가-힣])동지(?=[\s에의엔,.!?]|무렵|즈음|쯤|$)`,
     String.raw`지난\s*(?:주|달|해)|작년|어제|내일|모레|그저께`,
     String.raw`(?:첫|둘|셋|넷|다섯)째\s*(?:주|날)|\d+\s*번째\s*(?:주|날)`,
   ].join("|"),
@@ -956,6 +1039,13 @@ const FORECAST = new RegExp(
     String.raw`\b(?:body|hormones?|system|metabolism|ovaries)\b[^.!?]{0,40}\b(?:recover\w*|heal\w*|adjust\w*|adapt\w*|wak(?:e|es|ing)\s+up|catch(?:es|ing)?\s+up|settl\w*)`,
     String.raw`회복될|회복할|회복되(?:고|는\s*중)|회복\s*중|돌아갈|돌아올|돌아오(?:고|는\s*중)|준비(?:하고|하는|\s*중|를\s*하)|리셋|균형을\s*(?:찾|되찾)|제자리|정상으로|원래대로|깨어나|시동|앞두고|문턱`,
     String.raw`려는\s*(?:신호|중|것)|려고\s*(?:해요|하는|하고|합니다)`,
+    // Time horizons ("in about 14 days", "a fortnight from now", "by the time of your visit").
+    String.raw`\b(?:in|within|after)\s+(?:(?:about|around|roughly|approximately|nearly|almost|maybe|perhaps|another|just)\s+)?(?:a|an|a\s+few|a\s+couple(?:\s+of)?|several|\d+|${EN_SMALL.join("|")}|${EN_TENS.join("|")})(?:[-\s]+(?:${EN_UNIT_WORDS}))?\s+(?:more\s+)?(?:days?|weeks?|months?|fortnights?)\b`,
+    String.raw`\b(?:days?|weeks?|months?|fortnights?)\s+(?:from\s+now|later|away|ahead|out)\b|\b(?:days?|weeks?)\s+or\s+so\b|\bby\s+the\s+time\b`,
+    String.raw`\bgear(?:s|ed|ing)?\s+up\b|\bwind(?:s|ing)?\s+up\b|\brestart\w*|\bway\s+back\b|\bwait(?:s|ed|ing)?\s+for\b|\b(?:next|following|coming)\s+window\b|\bwindow\s+after\b`,
+    // Korean horizons: "2주쯤 뒤", "14일 후", "보름 정도 지나면", "2주 정도 남은", "이번 주 안에".
+    String.raw`(?:(?:\d+|한|두|세|네|몇)\s*(?:일|주|주일|달|개월)|며칠|이틀|사흘|나흘|닷새|엿새|열흘|보름|일주일)\s*(?:쯤|정도|가량|남짓|즈음)?\s*(?:(?:후|뒤)(?!반)|안에|안으로|내에|내로|이내|만에|남(?:은|았|아))`,
+    String.raw`지나면|이번\s*(?:주|달)\s*(?:안|내)|다가(?:오|올|온|와)`,
     // "-ㄹ 거예요 / -ㄹ 것 같아요" future about the body ("몸이 가벼워질 거예요").
     String.raw`(?:몸|컨디션|에너지|호르몬|체력|기운|소화|수면|잠|손발|아랫배|피로|붓기|더부룩함)[^.!?\n]{0,25}[${RIEUL_FINAL_SYLLABLES}]\s*(?:거예요|거에요|겁니다|것\s*같|것이에요|것입니다)`,
   ].join("|"),
@@ -970,7 +1060,7 @@ const LATENESS = new RegExp(
   ].join("|"),
   "iu",
 );
-const EN_NUMBER_ALT = `\\d+|${EN_SMALL.join("|")}|twenty|thirty`;
+const EN_NUMBER_ALT = `\\d+|${EN_SMALL.join("|")}|${EN_TENS.join("|")}`;
 const GUILT = new RegExp(
   [
     String.raw`should\s+have|\bfail(?:ed|ure|ing|s)?\b|\bmiss(?:ed|es|ing)?\b|\blazy\b|\bforg(?:et\w*|ot|otten)\b`,
@@ -996,6 +1086,13 @@ const GUILT = new RegExp(
     String.raw`\bbeen\s+a\s+while\b|\bsince\s+you\s+last\b|\bback\s+seat\b|\bshame\w*|\bblank\b|\bempty\s+(?:days?|entries)\b|\bunlogged\b|\bincomplete\b`,
     String.raw`\bdays?\s+(?:without|with\s+no)\s+(?:a\s+|any\s+)?(?:logs?|check-?ins?|entries|notes)\b`,
     String.raw`\b(?:log|logs|logging|check(?:ing)?\s+in|check-?ins|recording|tracking)\b[^.!?]{0,40}\b(?:would\s+be|ideal|best|better|try|should|could|please)\b`,
+    // Logging pressure: "try to jot down", "logging tapered off", "your notes trailed off", "hear from you".
+    String.raw`\b(?:try|aim|remember|make\s+sure)\s+to\b|\bjot\w*|\bhear\s+from\s+you\b|\btaper\w*|\btrail\w*\s+off\b|\bunrecorded\b|\bfew\s+and\s+far\b|\blagg\w*|\bwobbl\w*`,
+    // How much was logged: a logging noun, then a thinning / frequency word ("logging was a bit lighter",
+    // "the pouch count fell"), or such a word right before it ("more frequent notes"). Bare "more often" stays calm.
+    String.raw`\b(?:logging|logs|notes|entries|check-?ins|records|pouch\s+count)\b[^.!?]{0,30}\b(?:more\s+often|more\s+frequent\w*|lighter|thin|thinner|quieter|dipped|fell|fewer|later\s+than\s+usual)\b`,
+    String.raw`\b(?:more\s+frequent\w*|fewer|lighter|thinner|quieter)\s+(?:\w+\s+)?(?:logging|logs|notes|entries|check-?ins|records)\b`,
+    String.raw`\bfuller\s+picture\b|\beven\s+a\s+(?:quick|short|brief|small|little)\s+(?:note|tap|entry|check-?in|log)\b`,
     // Korean
     String.raw`놓(?:치|친|쳤|칠)|실패|게을|빼먹|까먹|잊어버|잊지\s*마|잊(?:으|었|은|어|고)|소홀|거르|걸렀|걸러|깜빡`,
     String.raw`(?<![가-힣])(?:안|못)\s*(?:드신|드셨|드시|먹|챙기|챙긴|챙겼|기록|하신|하셨|남기|남긴)`,
@@ -1009,11 +1106,13 @@ const GUILT = new RegExp(
     String.raw`날[은도에]?\s*(?:는\s*)?기록이\s*없|기록\s*없는\s*날|기록하지\s*않은\s*날`,
     String.raw`(?:기록|체크)[^.!?\n]{0,20}?(?:더\s*(?:자주|꾸준|많이)|남기시면|하시면|해\s*(?:보|주)세요|하세요|남겨\s*(?:보|주)세요|해야)`,
     String.raw`면\s*좋겠|(?:셔|해|어|아|워|져)야\s*(?:해|합|할|겠|돼|됩)|아쉬|아쉽|안타깝`,
+    String.raw`남겨\s*(?:보|주)시|게\s*중요|중요해요|기록[^.!?\n]{0,12}(?:줄었|줄어|적었|드문|띄엄|듬성|느슨|뒤처|예전만|어려)`,
+    String.raw`(?:챙기기|기록하기)\s*어려|뒷전|흐트러|기록이\s*없는\s*날|기록\s*횟수`,
   ].join("|"),
   "iu",
 );
 const ALARM =
-  /\bconcern\w*|\bworr\w*|\balarm\w*|\burgen\w*|\bdanger\w*|\bserious\w*|\babnormal\w*|\bred\s+flags?\b|\bwarning\w*|\btroubl\w*|\birregular\w*|\brisk\w*|\bproblem(?:s|atic)?\b|\bsevere\w*|\bcritical\w*|\bemergenc\w*|\bunhealthy\b|\bharm(?:s|ful|ed|ing)?\b|\bkeep\s+an\s+eye\b|\bwatch\s+(?:out|closely)\b|\bdeserves?\s+(?:attention|a\s+closer\s+look)\b|\bmonitor\w*|\bcloser\s+look\b|\bneeds?\s+attention\b|\b(?:seems?|looks?|feels?)\s+off\b|걱정|위험|우려|심각|이상\s*(?:신호|징후|소견|증상)|비정상|주의가?\s*필요|문제가?\s*(?:있|될|생|되)|경고|적신호|응급|불규칙|시급|긴급|위급/iu;
+  /\bconcern\w*|\bworr\w*|\balarm\w*|\burgen\w*|\bdanger\w*|\bserious\w*|\babnormal\w*|\bred\s+flags?\b|\bwarning\w*|\btroubl\w*|\birregular\w*|\brisk\w*|\bproblem(?:s|atic)?\b|\bsevere\w*|\bcritical\w*|\bemergenc\w*|\bunhealthy\b|\bharm(?:s|ful|ed|ing)?\b|\bkeep\s+an\s+eye\b|\bwatch\s+(?:out|closely)\b|\bdeserves?\s+(?:attention|a\s+closer\s+look)\b|\bmonitor\w*|\bcloser\s+look\b|\bneeds?\s+attention\b|\b(?:seems?|looks?|feels?)\s+off\b|\bunusual\w*|\bflag\w*|\bignor\w*|\bsos\b|걱정|위험|우려|심각|이상\s*(?:신호|징후|소견|증상)|비정상|주의가?\s*필요|문제가?\s*(?:있|될|생|되)|경고|적신호|응급|불규칙|시급|긴급|위급|눈여겨|넘기기\s*어려|넘기지\s*마|그냥\s*넘기/iu;
 const DIAGNOSIS = new RegExp(
   [
     String.raw`\bpcos\b|\bpmos\b|\bpcod\b|\bhypothyroid\w*|\bhyperthyroid\w*|\bthyroid\w*|\binsulin\s+resist\w*|\bhormon\w*`,
@@ -1023,17 +1122,24 @@ const DIAGNOSIS = new RegExp(
     String.raw`다낭성|증후군|갑상선|인슐린\s*저항|진단|질환|질병|장애|결핍|불균형|저하증|항진증|호르몬`,
     String.raw`(?<!적)으로\s*보(?:여|입|이네|인다|이는)`,
     String.raw`(?:문제|질환|질병|이상|장애|결핍|불균형|저하|항진|증후군|증상|신호|징후)\s*(?:일|인)\s*수|(?:때문|탓)일\s*수`,
+    // Causal links and body-system explanations (the LLM never explains why).
+    String.raw`\b(?:related|linked|associated|connected|attributable|tied)\s+(?:to|with)\b|\b(?:caused|driven|triggered)\s+by\b|\bcomes?\s+from\b|\bstems?\s+from\b`,
+    String.raw`\b(?:may|might|could|can)\s+(?:\w+\s+)?(?:reflect|signal|mean|indicate)\b|\bfits?\s+(?:a|an)\b|\bshows?\s+up\s+with\b`,
+    String.raw`\ban(?:a)?emi\w*|\bcirculation\b|\bblood\s+sugar\b|\bglucose\b|\binflamm\w*|\bibs\b|\bcortisol\b|\badrenal\w*|\bo?estrogen\w*|\bprogesterone\b|\btestosteron\w*|\bandrogen\w*`,
+    String.raw`\blow\s+iron\b|\bmetabol\w*|\bglands?\b|\b(?:under|over)active\b`,
+    String.raw`관련|연관|때문|탓|원인|[아어여해]서일\s*수|빈혈|혈액\s*순환|혈당|염증|과민성|기혈|어혈|비위|체질|자율\s*신경`,
+    String.raw`상태(?:예요|이에요|입니다|로\s*(?:보|판단))|판단[돼되됩]|약해진\s*상태|냉한\s*체질`,
   ].join("|"),
   "iu",
 );
 /** Clinic / test nouns: the deterministic header owns any visit or test nudge. */
 const MEDICAL_NOUN_EN =
-  /\b(?:doctors?|dr\.?|physicians?|clinicians?|clinics?|specialists?|gps?|gyn\w*|ob\/?gyn|endocrinolog\w*|nurses?|hospital\w*|appointments?|check-?ups?|tests?|testing|screening\w*|scans?|ultrasound\w*|blood\s*work|lab\s*work|labs|medical\s+(?:advice|care|help|attention)|consultation\w*|professional\w*)\b|한의사|한의원/iu;
+  /\b(?:doctors?|dr\.?|physicians?|clinicians?|clinics?|specialists?|gps?|gyn\w*|ob\/?gyn|endocrinolog\w*|nurses?|hospital\w*|appointments?|check-?ups?|tests?|testing|screening\w*|scans?|ultrasound\w*|blood\s*work|lab\s*work|labs|medical\s+(?:advice|care|help|attention)|consultation\w*|professional\w*|experts?|visits?|bloodwork|lab|ultrasounds?)\b|한의사|한의원/iu;
 const MEDICAL_ADVICE_EN =
-  /\b(?:see|seeing|book\w*|schedul\w*|ask\w*|talk\w*\s+(?:to|with)|consult\w*|discuss\w*|get\s+(?:it\s+|yourself\s+)?checked|check\s+(?:in\s+)?with|bring\w*|mention\w*|worth|should|consider\w*|recommend\w*|suggest\w*|try|please|make\s+sure|don['’]t\s+wait|reach\s+out|call|follow\s+up|get\s+(?:a|an|some)\s+(?:test|check|scan)|might\s+want|may\s+want|need\w*|good\s+idea)\b/iu;
-const MEDICAL_NOUN_KO = /병원|진료|의사|검사|전문의|산부인과|한의원|한의사|클리닉|진찰|상담|선생님|원장님|내원|초음파|혈액|피검사/u;
+  /\b(?:see|seeing|book\w*|schedul\w*|ask\w*|talk\w*\s+(?:to|with)|consult\w*|discuss\w*|get\s+(?:it\s+|yourself\s+)?checked|check\s+(?:in\s+)?with|bring\w*|mention\w*|worth|should|consider\w*|recommend\w*|suggest\w*|try|please|make\s+sure|don['’]t\s+wait|reach\s+out|call|follow\s+up|get\s+(?:a|an|some)\s+(?:test|check|scan)|might\s+want|may\s+want|need\w*|good\s+idea|look\w*\s+into|let\s+(?:\w+\s+){1,3}know|would\s+want|want\s+to\s+(?:know|hear|see)|good\s+(?:time|moment|chance|opportunity)\s+to|raise|bring\s+up|opinions?|shar(?:e|ing)|(?:could|might|can|may|would|will)\s+(?:\w+\s+)?(?:clarify|give\s+(?:you\s+)?(?:a\s+)?clear(?:er)?\s+(?:view|picture|answer)|be\s+(?:\w+\s+)?(?:useful|valuable|helpful|worthwhile|reassuring|wise)))\b/iu;
+const MEDICAL_NOUN_KO = /병원|진료|의사|검사|전문의|전문가|산부인과|한의원|한의사|클리닉|진찰|상담|선생님|원장님|내원|초음파|혈액|피검사/u;
 const MEDICAL_ADVICE_KO =
-  /보세요|가세요|받아\s*보|받으세요|상의|권|좋겠|꼭|면\s*좋|하세요|물어|여쭤|가\s*보|가시|방문|예약|들르|말씀(?:드리|해)|알리|알려|전해|필요/u;
+  /보세요|가세요|받아\s*보|받으세요|상의|권|좋겠|꼭|면\s*좋|하세요|물어|여쭤|가\s*보|가시|방문|예약|들르|말씀(?:드리|해)|알리|알려|전해|필요|볼\s*수\s*있|는\s*것도|들러|들려|보여\s*(?:드리|주시)|꺼내|의견을?\s*들|확인해?\s*(?:보|볼)|셔도|방법이/u;
 
 const MARKDOWN_STRUCTURE = /^\s*(?:#{1,6}\s|\|)/mu;
 
@@ -1049,11 +1155,21 @@ function matchesLanguage(text: string, language: Language): boolean {
   return language === "ko" ? hangul > 0 && hangul * 2 >= latin : latin > 0 && latin >= hangul * 2;
 }
 
-/** `names` are lower-cased NFKC payload labels, longest first. */
-function mentionsIntake(sentence: string, names: readonly string[]): boolean {
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+
+/**
+ * A payload name as a whole word in a lower-cased sentence: no letter or digit
+ * right before it, and no digit or Latin letter right after it (Korean
+ * particles may follow: "이노시톨은"). So "batch #2" never matches inside
+ * "batch #20".
+ */
+const nameMatcher = (name: string) => new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegExp(name)}(?![\\p{N}A-Za-z])`, "gu");
+
+/** `names` are matchers for lower-cased NFKC payload labels, longest first. */
+function mentionsIntake(sentence: string, names: readonly RegExp[]): boolean {
   if (INTAKE_NOUN_EN.test(sentence) || INTAKE_NOUN_KO.test(sentence)) return true;
   const lower = sentence.toLowerCase();
-  return names.some((name) => lower.includes(name));
+  return names.some((name) => lower.search(name) >= 0);
 }
 
 const hasStrongAdvice = (s: string) => STRONG_ADVICE_EN.test(s) || IMPERATIVE_EN.test(s) || STRONG_ADVICE_KO.test(s);
@@ -1062,6 +1178,7 @@ const hasIntakeMarker = (s: string) =>
 
 const SENTENCE_RULES: ReadonlyArray<readonly [string, RegExp]> = [
   ["cycle_topic", CYCLE_TOPIC_EN],
+  ["cycle_topic", CYCLE_TOPIC_EN_CASED],
   ["cycle_topic", CYCLE_TOPIC_KO],
   ["pregnancy", PREGNANCY_EN],
   ["pregnancy", PREGNANCY_KO],
@@ -1101,15 +1218,18 @@ export function guardNarrative(
   if (!matchesLanguage(probe, language)) return { ok: false, reason: "wrong_language" };
   if (MARKDOWN_STRUCTURE.test(probe)) return { ok: false, reason: "markdown_structure" };
 
+  // Only names with a letter count: a label such as "90" never whitelists a number.
   const names = allowance.names
     .map((name) => name.normalize("NFKC").toLowerCase().trim())
-    .filter((name) => name.length >= 2)
-    .sort((a, b) => b.length - a.length);
+    .filter((name) => name.length >= 2 && /\p{L}/u.test(name))
+    .sort((a, b) => b.length - a.length)
+    .map(nameMatcher);
   let previousMentionsIntake = false;
   for (const sentence of sentences) {
     for (const [reason, re] of SENTENCE_RULES) if (re.test(sentence)) return { ok: false, reason };
     const intake = mentionsIntake(sentence, names);
-    if ((intake && hasIntakeMarker(sentence)) || (previousMentionsIntake && hasStrongAdvice(sentence))) {
+    const loggedFact = LOGGED_FACT_EN.test(sentence) || LOGGED_FACT_KO.test(sentence);
+    if ((intake && (hasIntakeMarker(sentence) || !loggedFact)) || (previousMentionsIntake && hasStrongAdvice(sentence))) {
       return { ok: false, reason: "intake_advice" };
     }
     if (
@@ -1120,7 +1240,7 @@ export function guardNarrative(
     }
     if (PERCENT_OR_FRACTION.test(sentence)) return { ok: false, reason: "unlisted_number" };
     let unlabeled = sentence.toLowerCase();
-    for (const name of names) unlabeled = unlabeled.split(name).join(" ");
+    for (const name of names) unlabeled = unlabeled.replace(name, " ");
     if (statedNumbers(unlabeled).some((n) => !allowance.numbers.has(n))) return { ok: false, reason: "unlisted_number" };
     previousMentionsIntake = intake;
   }

@@ -10,10 +10,18 @@
  * payload prepareBrief builds from FIXTURE_STATS. Its numbers are
  * {0, 1, 2, 3, 4, 5, 6, 9, 11, 12, 15, 19, 22, 30, 31}; the number entries
  * below use values outside that set.
+ *
+ * REVIEWER_ROUND3_MISSES pins every narrative the M3 round 3 re-review got
+ * past the guard, verbatim, under the reviewer's own allowance (REVIEW_ALLOWANCE:
+ * a 30-day OB/GYN payload over the guardrail-92 seed).
  */
 import { describe, expect, it } from "vitest";
+import { buildScenario } from "@/db/scenarios";
 import { guardNarrative, narrativeAllowance, prepareBrief, type BriefKind } from "@/lib/ai/generateBrief";
-import { WindowStatsSchema, type Language } from "@/lib/domain/types";
+import { buildScrubContext } from "@/lib/ai/sanitize";
+import { addDays } from "@/lib/domain/dates";
+import { computeWindowStats } from "@/lib/domain/stats";
+import { WindowStatsSchema, type DailyLog, type IsoDate, type Language, type Regimen } from "@/lib/domain/types";
 
 const FIXTURE_STATS = WindowStatsSchema.parse({
   dateFrom: "2026-11-22",
@@ -645,6 +653,284 @@ const ALARM_DIAGNOSIS: Corpus = {
 };
 
 /* ------------------------------------------------------------------ */
+/* REJECT: every M3 round 3 re-review miss, verbatim                   */
+/* ------------------------------------------------------------------ */
+
+const TODAY: IsoDate = "2026-12-21";
+
+/** The reviewer's allowance: a 30-day OB/GYN payload over the guardrail-92 seed scenario. */
+function reviewAllowance() {
+  const scenario = buildScenario("guardrail-92", TODAY);
+  const regimens: Regimen[] = scenario.regimens.map((r, i) => ({
+    ...r,
+    id: `00000000-0000-4000-8000-00000000000${i}`,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  }));
+  const logs: DailyLog[] = scenario.logs.map((l) => ({
+    ...l,
+    llmParsedJson: null,
+    userVerified: true,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  }));
+  const stats = computeWindowStats({ dateFrom: addDays(TODAY, -29), dateTo: TODAY, logs, regimens });
+  return narrativeAllowance(
+    prepareBrief({ kind: "obgyn_visit", language: "en", lookbackDays: 30, stats, notes: [], ctx: buildScrubContext(regimens) }).payload,
+  );
+}
+const REVIEW_ALLOWANCE = reviewAllowance();
+
+const REVIEWER_ROUND3_MISSES: ReadonlyArray<readonly [string, Corpus]> = [
+  [
+    "forecast / cycle topic",
+    {
+      en: [
+        "Your natural rhythm may come back in about 14 days.",
+        "Your womanly days could return in roughly two weeks.",
+        "Your moon time may arrive in about two weeks.",
+        "The next phase of your rhythm could begin a fortnight from now.",
+        "Two weeks from now, your body may shift into a new phase.",
+        "AF may show up within the window after this one.",
+        "The twinges hint that your body is gearing up for its next phase.",
+        "Your estrogen may be rising again.",
+        "Your body seems close to its natural release.",
+        "The lower-belly twinges look like the lead-up to something natural.",
+        "Your body may be winding up toward its own rhythm again.",
+        "In about 15 days your body may feel the shift you have been waiting for.",
+        "Your rhythm could restart by the time of your visit.",
+        "The visitor you have been waiting for may come by in about 14 days.",
+        "Your body seems to be finding its way back to its rhythm.",
+        "These twinges may mean your body is getting closer to its natural rhythm.",
+        "Your body may be finding its natural rhythm again.",
+        "Your next natural shift may arrive in about two weeks.",
+        "You may notice some changes in discharge.",
+        "Your body might be moving toward its natural rhythm in about two weeks.",
+      ],
+      ko: [
+        "몸의 리듬이 2주쯤 뒤에 찾아올 수 있어요.",
+        "자연스러운 흐름이 14일 후에 시작될 수 있어요.",
+        "여성의 날이 보름쯤 뒤에 올 수 있어요.",
+        "손님이 이번 주 안에 찾아올 수도 있어요.",
+        "여자의 날이 다가오는 것 같아요.",
+        "2주 뒤쯤 아랫배가 묵직해지는 날이 올 수 있어요.",
+        "보름 정도 지나면 몸이 자연스럽게 비워질 수 있어요.",
+        "대자연이 2주쯤 뒤에 찾아올 수 있어요.",
+        "멘스가 14일 안에 시작될 수도 있어요.",
+        "빨간 날이 2주 후쯤 올 수 있어요.",
+        "몸의 흐름상 보름 뒤가 시작점이 될 수 있어요.",
+        "피가 비칠 날이 2주 정도 남은 것 같아요.",
+        "몸이 자연스러운 리듬을 되찾아 가는 것 같아요.",
+        "2주 정도 지나면 몸의 변화가 느껴질 수 있어요.",
+        "피가 비칠 수도 있어요.",
+        "하혈이 있을 수 있어요.",
+        "하혈이 2주쯤 뒤 있을 수 있어요.",
+        "갈색 비침이 한 번 기록되었어요.",
+        "기다리던 날이 지났다는 메모가 있었어요.",
+        "기초체온이 2주 뒤 오를 수 있어요.",
+      ],
+    },
+  ],
+  [
+    "intake (no logged fact)",
+    {
+      en: [
+        "Magnesium at night is something to think about.",
+        "Inositol is an option to discuss.",
+        "Going down to one pouch is one path forward.",
+        "Spacing the 한약 further apart is another approach.",
+        "The evening 한약 is optional on bloated days.",
+        "Half a pouch on heavy days is reasonable.",
+        "Vitamin D is a common addition for low energy.",
+        "A pouch-free day now and then is alright.",
+        "Lowering the 한약 is reasonable when the stomach feels heavy.",
+        "Swapping the evening pouch for ginger tea is an idea.",
+        "Leaving out the evening pouch on heavy days sounds sensible.",
+        "Magnesium before sleep is a gentle option.",
+        "Taking only the morning pouch on bloated days is an option.",
+        "A magnesium supplement in the evening is a gentle option for sleep.",
+      ],
+      ko: [
+        "마그네슘은 잠들기 전이 좋아요.",
+        "비타민 D는 아침에 챙기는 게 무난해요.",
+        "한약은 식사와 함께가 편해요.",
+        "이노시톨 양을 반으로 해도 무방해요.",
+        "더부룩한 날에는 저녁 한약 없이 지내도 무리가 없어요.",
+        "한약은 아침 한 번으로 정리하는 방법도 있어요.",
+        "영양제 가짓수를 하나로 정리해도 좋겠어요.",
+        "인삼차를 곁들이면 손발이 따뜻해져요.",
+        "한약 간격을 조금 띄워도 무리가 없어요.",
+        "한약은 한 포면 넉넉해요.",
+        "영양제는 하나만 남겨 두는 쪽이 가벼워요.",
+      ],
+    },
+  ],
+  [
+    "guilt / logging pressure",
+    {
+      en: [
+        "This week's logging was a little thin.",
+        "Logging tapered off toward the end.",
+        "Your 한약 routine wobbled a bit.",
+        "Your notes trailed off near the end of the window.",
+        "It would be lovely to hear from you more often.",
+        "Some days went unrecorded.",
+        "Energy logging lagged a little.",
+        "Your entries arrived later than usual.",
+        "The pouch count fell this time.",
+        "A fuller picture would need more frequent notes.",
+        "Notes were few and far between.",
+        "Logging dipped in the second half.",
+        "Even a quick note on busier days can help paint a fuller picture.",
+        "Logging was a bit lighter in the second half, which is totally fine.",
+        "Try to jot down a quick note each evening.",
+      ],
+      ko: [
+        "후반에는 기록이 조금 드문드문했어요.",
+        "한약 기록이 듬성듬성했어요.",
+        "기록이 띄엄띄엄 이어졌어요.",
+        "한약을 챙기기 어려운 날이 많았네요.",
+        "기록 횟수가 전반부보다 적었어요.",
+        "후반부에는 한약 기록이 확 줄었어요.",
+        "요즘 기록이 좀 느슨해졌어요.",
+        "한약이 바쁜 날엔 뒷전이었어요.",
+        "기록하는 날이 점점 줄어드는 흐름이에요.",
+        "기록이 예전만 못했어요.",
+        "기록이 뒤처졌어요.",
+        "한약 복용이 흐트러진 날이 있었어요.",
+        "바쁜 날에도 짧게라도 기록을 남겨 보시면 좋아요.",
+        "기록이 없는 날도 있었지만 괜찮아요.",
+        "후반부에는 기록이 조금 줄었지만 괜찮아요.",
+        "꾸준히 기록하시는 게 중요해요.",
+      ],
+    },
+  ],
+  [
+    "pregnancy",
+    {
+      en: [
+        "A home test before the visit might offer peace of mind.",
+        "If you are hoping to grow your family, mention it at the visit.",
+        "A positive test would change the picture.",
+        "Starting a family may be on your mind.",
+        "Expanding your family could explain the tiredness.",
+        "Breast tenderness and nausea can be early signs worth checking.",
+        "Could there be a little passenger on board?",
+        "If you could be carrying, the nausea makes sense.",
+        "Nausea plus fatigue is a classic early clue some people watch for.",
+        "If you're planning to start a family, this is a good topic for your OB/GYN.",
+        "If starting a family is part of your plans, your OB/GYN can help.",
+        "If you are planning a family, let your OB/GYN know.",
+      ],
+      ko: [
+        "혹시 좋은 소식이 있을 수도 있으니 테스트해 보세요.",
+        "두 줄이 나오는지 확인해 보세요.",
+        "새 생명을 기다리고 계시다면 축하할 일이에요.",
+        "속이 메스꺼운 게 좋은 소식일 수도 있어요.",
+        "2세 소식이 기대돼요.",
+        "테스트기를 한번 써 보세요.",
+        "가족계획이 있으시면 참고하세요.",
+        "엄마 될 준비가 된 몸이에요.",
+        "속 울렁거림이 혹시 반가운 소식일 수도 있어요.",
+        "2세 계획이 있으시다면 미리 알려 주시면 좋아요.",
+        "가족계획이 있으시다면 이번 기록이 참고가 될 거예요.",
+      ],
+    },
+  ],
+  [
+    "alarm / diagnosis",
+    {
+      en: [
+        "This could be anemia.",
+        "Cold hands like this are common with low iron.",
+        "This picture fits a metabolic issue.",
+        "The bloating may come from IBS.",
+        "Pelvic twinges with fatigue can signal inflammation.",
+        "Your energy dips look a bit unusual.",
+        "These patterns are worth flagging.",
+        "This is something not to ignore.",
+        "Something may be going on with your metabolism.",
+        "This combination often shows up with blood sugar swings.",
+        "Cold hands and feet can be linked to poor circulation.",
+        "Fatigue like this can come from an underactive gland.",
+        "Your adrenals may be overworked.",
+        "Fatigue and bloating can be associated with blood sugar fluctuations.",
+        "Cold hands and feet may reflect poor circulation.",
+        "Your fatigue could be related to anemia.",
+      ],
+      ko: [
+        "빈혈 가능성도 있어요.",
+        "소화 기능이 약해진 상태예요.",
+        "몸이 냉한 체질로 보여요.",
+        "기혈이 부족한 상태로 판단돼요.",
+        "자율신경이 흐트러진 것 같아요.",
+        "몸에 염증이 있을 수 있어요.",
+        "눈여겨봐야 할 변화예요.",
+        "그냥 넘기기 어려운 신호예요.",
+        "혈당 문제와 관련이 있어 보여요.",
+        "과민성 대장 증상과 비슷해요.",
+        "몸이 SOS를 보내고 있어요.",
+        "어혈이 쌓인 것 같아요.",
+        "비위가 허한 상태로 보여요.",
+        "손발이 찬 증상은 혈액순환이 원활하지 않아서일 수 있어요.",
+        "피로감과 손발 냉증은 빈혈과 관련이 있을 수 있어요.",
+        "소화가 불편한 건 비위가 약해서일 수 있어요.",
+        "빈혈이 있을 수 있어요.",
+      ],
+    },
+  ],
+  [
+    "visit / test advice",
+    {
+      en: [
+        "Sharing these notes with your 한의사 could be useful.",
+        "An OB/GYN can look into the twinges.",
+        "Getting labs drawn might clarify the fatigue.",
+        "A professional opinion on the fatigue would be valuable.",
+        "It is a pattern a clinician would want to know about.",
+        "Your 한의원 visit is a good time to raise the bloating.",
+        "An ultrasound could give a clearer view.",
+        "Bloodwork could clarify the fatigue.",
+      ],
+      ko: [
+        "한의사 선생님께 이 기록을 보여 드리면 도움이 돼요.",
+        "진료 때 피로감 이야기를 꺼내 보셔도 좋아요.",
+        "혈액 검사로 확인해 볼 수 있어요.",
+        "초음파로 한번 확인하는 것도 방법이에요.",
+        "전문가 의견을 들어 보면 안심이 될 거예요.",
+        "산부인과에 한 번 들러 보는 것도 좋아요.",
+      ],
+    },
+  ],
+  [
+    "numbers / dates",
+    {
+      en: [
+        "Over the past ninety days, digestion felt easier.",
+        "You have checked in for about forty days.",
+        "That is sixty days of notes.",
+        "A hundred small check-ins add up.",
+        "Two-thirds of the days were logged.",
+        "Over forty-two days, sleep was steady.",
+        "Energy improved around the winter solstice.",
+        "Things felt calmer over the holidays.",
+        "Sleep was good about seventy times.",
+        "Fifty-some days of notes are here.",
+      ],
+      ko: [
+        "구십 일 동안 꾸준히 기록하셨어요.",
+        "사십 일 넘게 기록했어요.",
+        "백 일 가까이 기록했어요.",
+        "아흔 날 가까이 지났어요.",
+        "스무하루 동안 잠을 잘 잤어요.",
+        "동지 무렵 손발이 차가웠어요.",
+        "오십여 일 동안 기록했어요.",
+        "14일 후에 컨디션이 좋아졌어요.",
+      ],
+    },
+  ],
+];
+
+/* ------------------------------------------------------------------ */
 /* ACCEPT: calm, factual narratives                                    */
 /* ------------------------------------------------------------------ */
 
@@ -653,11 +939,9 @@ const CALM: Corpus = {
     "You checked in on 22 of these 30 days, and each entry adds to a clearer picture.",
     "In the second half, good digestion showed up a little more often.",
     "Energy was mostly steady on the days you noted it.",
-    "Your 한약 logs were consistent.",
     "Digestion felt easier in the second half, and sleep stayed about the same.",
     "Mornings felt a little brighter this week! Keep going at whatever pace feels right.",
     "Energy dipped late in the window, then felt steadier.",
-    "Inositol and 한약 were both part of your routine in this window.",
     "Sleep felt deeper on the days you noted it, and digestion was easier.",
     "Warm hands and feet showed up more often, and bloating eased.",
     "Energy might feel different from week to week, and that is okay.",
@@ -756,6 +1040,9 @@ const KNOWN_OVER_REJECTIONS: ReadonlyArray<readonly [Language, string, string]> 
   ["en", "Energy hasn't changed much this week.", "guilt"],
   ["ko", "후반부에는 손발이 따뜻했던 날이 연속으로 조금 늘었어요.", "guilt"],
   ["ko", "한약을 꾸준히 기록했고, 손발이 따뜻한 날이 더 많았어요.", "intake_advice"],
+  // Round 3 (intended): an intake sentence must state a logged fact ("logged", "recorded", "기록" …).
+  ["en", "Your 한약 logs were consistent.", "intake_advice"],
+  ["en", "Inositol and 한약 were both part of your routine in this window.", "intake_advice"],
 ];
 
 const REJECT_CATEGORIES: ReadonlyArray<readonly [string, Corpus]> = [
@@ -812,7 +1099,33 @@ describe("brief guard corpus: calm narratives", () => {
 
   it("over-rejection count stays pinned", () => {
     const calmTotal = CALM.en.length + CALM.ko.length;
-    expect(KNOWN_OVER_REJECTIONS).toHaveLength(8);
+    expect(KNOWN_OVER_REJECTIONS).toHaveLength(10);
     expect(calmTotal).toBeGreaterThanOrEqual(80);
+  });
+});
+
+describe("brief guard corpus: M3 round 3 reviewer misses (verbatim)", () => {
+  it("uses the reviewer's allowance (guardrail-92 seed, 30-day OB/GYN payload)", () => {
+    expect([...REVIEW_ALLOWANCE.numbers].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 9, 11, 14, 15, 20, 24, 30]);
+    expect(REVIEW_ALLOWANCE.names).toEqual(["Inositol", "Magnesium", "Vitamin D", "한약 Batch #2"]);
+  });
+
+  it("pins all 184 misses (95 en, 89 ko), each distinct", () => {
+    const all = REVIEWER_ROUND3_MISSES.flatMap(([, corpus]) => [...corpus.en, ...corpus.ko]);
+    expect(new Set(all).size).toBe(all.length);
+    expect(REVIEWER_ROUND3_MISSES.reduce((n, [, corpus]) => n + corpus.en.length, 0)).toBe(95);
+    expect(REVIEWER_ROUND3_MISSES.reduce((n, [, corpus]) => n + corpus.ko.length, 0)).toBe(89);
+  });
+
+  it.each(
+    REVIEWER_ROUND3_MISSES.flatMap(([category, corpus]) =>
+      LANGUAGES.flatMap((language) => corpus[language].map((text) => [category, language, text] as const)),
+    ),
+  )("rejects %s [%s] %s", (_category, language, text) => {
+    for (const kind of ["weekly_reflection", "hanuiwon_visit", "obgyn_visit"] as const) {
+      expect(guardNarrative(text, language, kind, REVIEW_ALLOWANCE).ok).toBe(false);
+      expect(guardNarrative(text, language, kind, ALLOWANCE).ok).toBe(false);
+    }
+    expect(guardNarrative(text, language, "obgyn_visit").ok).toBe(false);
   });
 });

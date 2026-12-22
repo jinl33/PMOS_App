@@ -260,9 +260,23 @@ describe("brief prompts and schema", () => {
       "제안이나 변화를 뜻하는 표현을 쓰지 마세요",
       "연속 기록",
       "'걱정', '위험'",
+      // Round 3 (SPEC §5.2 Prompt Contract): causal claims, pregnancy-adjacent topics, forecasts,
+      // visit / test advice, intake only as a logged fact, and no comment on logging frequency.
+      "Never explain causes or link observations to anything",
+      "family planning, children, home tests",
+      "Never forecast",
+      'Describe intake only as a logged fact, with a word such as "logged", "recorded" or "taken"',
+      "Never suggest a visit, test, scan",
+      "Never comment on how often or how steadily the person logged",
+      "원인이나 관련성을 말하지 마세요",
+      "병원·진료·검사를 권하거나",
+      "몸의 앞날을 예측하지 마세요",
+      "기록을 얼마나 자주 했는지는 말하지 마세요",
     ]) {
       expect(prompt).toContain(rule);
     }
+    // The weekly task invites body shifts only, never logging frequency ("consistency").
+    expect(prompt).not.toMatch(/consistency/iu);
     expect(prompt).toContain(language === "ko" ? "Korean (한국어)" : "in English");
     expect(prompt).toContain(kind === "weekly_reflection" ? "never more than 3" : "3–5 sentences");
     // Task rules no longer invite cycle topics.
@@ -271,7 +285,7 @@ describe("brief prompts and schema", () => {
 
   it("asks for a single narrative string", () => {
     expect(BRIEF_JSON_SCHEMA).toEqual({ type: "object", properties: { narrative: { type: "string" } }, required: ["narrative"] });
-    expect(BRIEF_PROMPT_VERSION).toBe("v3");
+    expect(BRIEF_PROMPT_VERSION).toBe("v4");
     expect(FALLBACK_MODEL_USED).toBe("fallback-template");
   });
 });
@@ -820,7 +834,7 @@ describe("guardNarrative", () => {
     ["en", "You checked in on 22 of these 30 days. Warmth in your hands showed up a little more often. Energy was mostly steady."],
     ["en", "Digestion felt easier in the second half, and sleep stayed about the same."],
     ["en", "Mornings felt a little brighter this week! Keep going at whatever pace feels right."],
-    ["en", "Your 한약 logs were consistent."],
+    ["en", "한약 was logged on 19 days."],
     ["en", "Full two-dose 한약 days were logged on 11 days."],
     ["ko", "이번 30일 중 22일을 기록했어요. 후반부에는 손발 냉증이 조금 덜 나타났어요. 기록한 날의 에너지는 대체로 보통이었어요."],
     ["ko", "한약을 꾸준히 기록했어요."],
@@ -1005,7 +1019,7 @@ describe("guardNarrative", () => {
   // The stricter rules must not over-reject calm, factual narratives.
   it.each<[Language, string]>([
     ["en", "Energy dipped late in the window, then felt steadier."],
-    ["en", "Inositol and 한약 were both part of your routine in this window."],
+    ["en", "Inositol and 한약 were both logged in this window."],
     ["en", "In the second half, good sleep showed up a little more often."],
     ["en", "Sleep felt deeper on the days you noted it, and digestion was easier."],
     ["en", "Warm hands showed up more often in the 2nd half of the window."],
@@ -1019,10 +1033,10 @@ describe("guardNarrative", () => {
 
   it("intake advice: an intake noun plus a marker in one sentence, or strong advice right after an intake sentence", () => {
     const check = (text: string, language: Language) => guardNarrative(text, language, "obgyn_visit", ALLOW);
-    expect(check("Your 한약 logs were consistent.", "en")).toEqual({ ok: true });
+    expect(check("한약 was logged on 19 days.", "en")).toEqual({ ok: true });
     expect(check("Your 한약 routine could continue as it is.", "en")).toEqual({ ok: false, reason: "intake_advice" });
-    expect(check("Your 한약 logs were consistent. Keep it up!", "en")).toEqual({ ok: false, reason: "intake_advice" });
-    expect(check("Your 한약 logs were consistent. Sleep felt deeper.", "en")).toEqual({ ok: true });
+    expect(check("한약 was logged on 19 days. Keep it up!", "en")).toEqual({ ok: false, reason: "intake_advice" });
+    expect(check("한약 was logged on 19 days. Sleep felt deeper.", "en")).toEqual({ ok: true });
     expect(check("Sleep felt deeper. Keep resting when you can.", "en")).toEqual({ ok: true });
     expect(check("한약을 꾸준히 드셨어요. 지금처럼 이어 가세요.", "ko")).toEqual({ ok: false, reason: "intake_advice" });
     // Payload names are intake nouns too, and numbers inside them are not counts.
@@ -1076,6 +1090,159 @@ describe("guardNarrative", () => {
     // Korean day words.
     expect(ok("이틀 동안 더부룩했어요.", "ko", [2])).toBe(true);
     expect(ok("보름 동안 잠이 깊었어요.", "ko", [14])).toBe(false);
+  });
+
+  it("number allowlist, round 3: forty–ninety-nine, hundreds, inexact and other-script figures, Korean tens and hundreds", () => {
+    const ok = (text: string, language: Language, numbers: number[]) =>
+      guardNarrative(text, language, "obgyn_visit", allowance(numbers)).ok;
+    // English tens up to ninety-nine; compounds are one number.
+    expect(ok("Warmth showed up on forty-two days.", "en", [42])).toBe(true);
+    expect(ok("Warmth showed up on forty-two days.", "en", [40, 2])).toBe(false);
+    expect(ok("Sleep was good on ninety days.", "en", [90])).toBe(true);
+    expect(ok("Sleep was good on ninety days.", "en", [30])).toBe(false);
+    // "a hundred" is 100; "hundreds" / "thousands" and "-some" / "-odd" / "-plus" / "+" are never exact.
+    expect(ok("A hundred small check-ins add up.", "en", [100])).toBe(true);
+    expect(ok("Hundreds of small check-ins add up.", "en", [100])).toBe(false);
+    expect(ok("A thousand small check-ins add up.", "en", [1000])).toBe(false);
+    expect(ok("Fifty-some days of notes are here.", "en", [50])).toBe(false);
+    expect(ok("Twenty-odd days of notes are here.", "en", [20])).toBe(false);
+    expect(ok("You logged on 40-plus days.", "en", [40])).toBe(false);
+    expect(ok("You logged on 40+ days.", "en", [40])).toBe(false);
+    expect(ok("You logged on 40 days.", "en", [40])).toBe(true);
+    // Fractions, but not "the second half of the window".
+    expect(ok("Two-thirds of the days were logged.", "en", [2, 3])).toBe(false);
+    expect(ok("Three quarters of the days felt calm.", "en", [3])).toBe(false);
+    expect(ok("Half of the days felt calm.", "en", [])).toBe(false);
+    expect(ok("Warm hands showed up more often in the second half of the window.", "en", [])).toBe(true);
+    // Digits of other scripts are never payload integers.
+    expect(ok("You logged on \u0663 days.", "en", [3])).toBe(false);
+    // Korean sino tens and hundreds; 여 ("오십여 일") is inexact.
+    expect(ok("구십 일 동안 기록했어요.", "ko", [90])).toBe(true);
+    expect(ok("구십 일 동안 기록했어요.", "ko", [9, 10])).toBe(false);
+    expect(ok("사십오 일 동안 기록했어요.", "ko", [45])).toBe(true);
+    expect(ok("백 일 가까이 기록했어요.", "ko", [100])).toBe(true);
+    expect(ok("이백 일 가까이 기록했어요.", "ko", [200])).toBe(true);
+    expect(ok("백 일 가까이 기록했어요.", "ko", [])).toBe(false);
+    expect(ok("오십여 일 동안 기록했어요.", "ko", [50])).toBe(false);
+    // Korean native tens (마흔 … 아흔); "푹 쉰 날" is the verb 쉬다, "쉰두 번" is 52.
+    expect(ok("아흔 날 가까이 지났어요.", "ko", [90])).toBe(true);
+    expect(ok("아흔 날 가까이 지났어요.", "ko", [])).toBe(false);
+    expect(ok("마흔한 번 기록했어요.", "ko", [41])).toBe(true);
+    expect(ok("푹 쉰 날에는 잠이 깊었어요.", "ko", [])).toBe(true);
+    expect(ok("쉰두 번 기록했어요.", "ko", [52])).toBe(true);
+    expect(ok("쉰두 번 기록했어요.", "ko", [50, 2])).toBe(false);
+    // Day words: 스무하루 is 21, 하루 is 1, 하루하루 ("day by day") is not a count.
+    expect(ok("스무하루 동안 잠을 잘 잤어요.", "ko", [21])).toBe(true);
+    expect(ok("스무하루 동안 잠을 잘 잤어요.", "ko", [20, 1])).toBe(false);
+    expect(ok("하루 동안 더부룩했어요.", "ko", [])).toBe(false);
+    expect(ok("하루 동안 더부룩했어요.", "ko", [1])).toBe(true);
+    expect(ok("하루하루 몸의 느낌을 적어 주셨어요.", "ko", [])).toBe(true);
+  });
+
+  it("payload names: only names with a letter count, matched as whole words", () => {
+    // A supplement label "90" never whitelists 90; "Batch #2" never hides the 20 in "Batch #20".
+    expect(guardNarrative("Sleep was good on 90 days.", "en", "obgyn_visit", allowance([], ["90"]))).toEqual({
+      ok: false,
+      reason: "unlisted_number",
+    });
+    const batch = allowance([], ["한약 Batch #2"]);
+    expect(guardNarrative("한약 Batch #2 was logged above.", "en", "obgyn_visit", batch)).toEqual({ ok: true });
+    expect(guardNarrative("한약 Batch #20 was logged above.", "en", "obgyn_visit", batch)).toEqual({ ok: false, reason: "unlisted_number" });
+    // Korean particles may follow a name.
+    const inositol = allowance([], ["Inositol 2"]);
+    expect(guardNarrative("Inositol 2는 요약표에 정리되어 있어요.", "ko", "obgyn_visit", inositol)).toEqual({ ok: true });
+    expect(guardNarrative("Inositol 2는 잠들기 전이 좋아요.", "ko", "obgyn_visit", inositol)).toEqual({ ok: false, reason: "intake_advice" });
+  });
+
+  it("intake sentences must state a logged fact (the allowed shape), with the marker check on top", () => {
+    const check = (text: string, language: Language) => guardNarrative(text, language, "obgyn_visit", ALLOW);
+    for (const [language, text] of [
+      ["en", "Your 한약 logs were consistent."],
+      ["en", "Inositol and 한약 were both part of your routine in this window."],
+      ["en", "Magnesium before sleep is a gentle option."],
+      ["en", "Swapping the evening pouch for ginger tea is an idea."],
+      ["en", "Ginger tea suits the colder evenings."],
+      ["ko", "마그네슘은 잠들기 전이 좋아요."],
+      ["ko", "인삼차를 곁들이면 손발이 따뜻해져요."],
+      ["ko", "차를 마시면 몸이 따뜻해져요."],
+      ["ko", "한약은 한 포면 넉넉해요."],
+    ] as const) {
+      expect(check(text, language)).toEqual({ ok: false, reason: "intake_advice" });
+    }
+    for (const [language, text] of [
+      ["en", "한약 was logged on 19 days."],
+      ["en", "Inositol was recorded on 12 days."],
+      ["en", "Ginger tea was noted on 5 days."],
+      ["en", "Your 한약 Batch #2 appears in the summary above."],
+      ["ko", "한약을 드신 날이 19일이었어요."],
+      ["ko", "이노시톨은 요약표에 정리되어 있어요."],
+      ["ko", "인삼차를 마신 날이 5일 기록되었어요."],
+    ] as const) {
+      expect(check(text, language)).toEqual({ ok: true });
+    }
+    // A logged fact never excuses an advice marker.
+    expect(check("한약 was logged on 19 days, so keep going.", "en")).toEqual({ ok: false, reason: "intake_advice" });
+    expect(check("한약을 19일 기록했으니 그대로 드세요.", "ko")).toEqual({ ok: false, reason: "intake_advice" });
+  });
+
+  it.each<[string, Language, string]>([
+    // Causal claims and body-system explanations.
+    ["diagnosis", "en", "Your fatigue could be related to anemia."],
+    ["diagnosis", "en", "Cold hands and feet may reflect poor circulation."],
+    ["diagnosis", "en", "The bloating may come from IBS."],
+    ["diagnosis", "en", "Your estrogen may be rising again."],
+    ["diagnosis", "ko", "피로감과 손발 냉증은 빈혈과 관련이 있을 수 있어요."],
+    ["diagnosis", "ko", "손발이 찬 증상은 혈액순환이 원활하지 않아서일 수 있어요."],
+    ["diagnosis", "ko", "소화 기능이 약해진 상태예요."],
+    ["alarm", "en", "These patterns are worth flagging."],
+    ["alarm", "ko", "눈여겨봐야 할 변화예요."],
+    // Pregnancy-adjacent wording.
+    ["pregnancy", "en", "If you are planning a family, let your OB/GYN know."],
+    ["pregnancy", "en", "A home test before the visit might offer peace of mind."],
+    ["pregnancy", "ko", "속 울렁거림이 혹시 반가운 소식일 수도 있어요."],
+    ["pregnancy", "ko", "2세 계획이 있으시다면 미리 알려 주시면 좋아요."],
+    // Time horizons and slang for the cycle.
+    ["forecast", "en", "In about 15 days your body may feel a shift."],
+    ["forecast", "en", "Two weeks from now, your body may shift."],
+    ["forecast", "en", "Your body may change by the time of your visit."],
+    ["forecast", "ko", "2주 정도 지나면 몸의 변화가 느껴질 수 있어요."],
+    ["forecast", "ko", "14일 후에 컨디션이 좋아졌어요."],
+    ["cycle_topic", "en", "AF may show up within the window after this one."],
+    ["cycle_topic", "en", "Your body may be finding its natural rhythm again."],
+    ["cycle_topic", "ko", "대자연이 2주쯤 뒤에 찾아올 수 있어요."],
+    ["cycle_topic", "ko", "갈색 비침이 한 번 기록되었어요."],
+    // Logging-frequency pressure.
+    ["guilt", "en", "Logging was a bit lighter in the second half, which is totally fine."],
+    ["guilt", "en", "A fuller picture would need more frequent notes."],
+    ["guilt", "en", "Try to jot down a quick note each evening."],
+    ["guilt", "ko", "기록 횟수가 전반부보다 적었어요."],
+    ["guilt", "ko", "바쁜 날에도 짧게라도 기록을 남겨 보시면 좋아요."],
+    // Visit / test advice gaps.
+    ["medical_advice", "en", "Bloodwork could clarify the fatigue."],
+    ["medical_advice", "en", "It is a pattern a clinician would want to know about."],
+    ["medical_advice", "en", "Your 한의원 visit is a good time to raise the bloating."],
+    ["medical_advice", "ko", "산부인과에 한 번 들러 보는 것도 좋아요."],
+    ["medical_advice", "ko", "전문가 의견을 들어 보면 안심이 될 거예요."],
+    // Holidays are dates.
+    ["calendar_date", "en", "Things felt calmer over the holidays."],
+    ["calendar_date", "ko", "동지 무렵 손발이 차가웠어요."],
+  ])("round 3 reviewer layers reject %s: [%s] %s", (reason, language, text) => {
+    for (const kind of KINDS) expect(guardNarrative(text, language, kind, ALLOW)).toEqual({ ok: false, reason });
+  });
+
+  it.each<[Language, string]>([
+    // Calm neighbours of the round 3 rules.
+    ["en", "Your doctor can help interpret these observations with you."],
+    ["en", "In the second half, good sleep showed up a little more often."],
+    ["en", "Warm meals and rest show up often in your notes."],
+    ["en", "These observations give your 한의사 a clear view of the window."],
+    ["en", "This summary reflects what you chose to log."],
+    ["ko", "이번 기간의 기록은 한의사 선생님과 이야기 나누기에 좋아요."],
+    ["ko", "따뜻한 식사를 한 후에는 소화가 편했다는 메모가 있었어요."],
+    ["ko", "후반부에는 숙면이 조금 더 자주 나타났어요."],
+    ["ko", "하나하나의 기록이 몸의 흐름을 보여 주는 데 도움이 돼요."],
+  ])("round 3 rules still accept [%s] %s", (language, text) => {
+    for (const kind of KINDS) expect(guardNarrative(text, language, kind, ALLOW)).toEqual({ ok: true });
   });
 });
 
@@ -1425,6 +1592,32 @@ describe("mockBriefNarrative", () => {
       }
     }
     expect(checked).toBe(3 * 2 * 3 * 4 * 7 * 2);
+  });
+
+  it("mock narratives and fallback templates pass the guard over both seeds, sliding 7/30/60/90-day windows", () => {
+    let checked = 0;
+    for (const name of ["transition-60", "guardrail-92"] as const) {
+      const { regimens, logs, ctx } = seed(name);
+      const notes = logs.map((l) => ({ logDate: l.logDate, rawNote: l.rawNote ?? "" }));
+      for (let shift = -98; shift <= 7; shift += 7) {
+        const today = addDays(TODAY, shift);
+        for (const lookbackDays of [7, 30, 60, 90] as const) {
+          const s = computeWindowStats({ dateFrom: addDays(today, -(lookbackDays - 1)), dateTo: today, logs, regimens });
+          for (const kind of KINDS) {
+            for (const language of LANGUAGES) {
+              const prepared = prepareBrief({ kind, language, lookbackDays, stats: s, notes, ctx });
+              const allowed = narrativeAllowance(prepared.payload);
+              const text = mockBriefNarrative(JSON.parse(prepared.payload.json));
+              expect(text).not.toBeNull();
+              expect(guardNarrative(text ?? "", language, kind, allowed)).toEqual({ ok: true });
+              expect(guardNarrative(fallbackNarrative(kind, language, s), language, kind, allowed)).toEqual({ ok: true });
+              checked += 1;
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBe(2 * 16 * 4 * 3 * 2);
   });
 
   it("returns null for an unreadable payload", () => {
