@@ -9,7 +9,7 @@
  */
 import { z } from "zod";
 import type { ApiError } from "../domain/types";
-import { getSessionEnv, getShortcutEnv } from "../server/env";
+import { getOriginEnv, getSessionEnv, getShortcutEnv } from "../server/env";
 
 export const SESSION_COOKIE_NAME = "pmos_session";
 export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 2592000
@@ -261,26 +261,107 @@ export function unauthorizedResponse(message = "Authentication required"): Respo
   return Response.json(body, { status: 401, headers: { "Cache-Control": "no-store" } });
 }
 
+/** 403 ApiError JSON (e.g., a cookie-authenticated write that fails the same-origin check). */
+export function forbiddenResponse(message = "Cross-site request blocked"): Response {
+  const body: ApiError = { error: { code: "forbidden", message } };
+  return Response.json(body, { status: 403, headers: { "Cache-Control": "no-store" } });
+}
+
+/* ------------------------------------------------------------------ */
+/* CSRF same-origin check (SPEC §6)                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Methods exempt from the same-origin check. Everything else (POST, PUT,
+ * PATCH, DELETE, and any unusual method) is treated as a state-changing write.
+ */
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+/** host[:port] as sent in a Host header: a DNS-ish name or IPv4, or a bracketed IPv6 literal. */
+const HOST_HEADER_RE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
+
+/** True for methods that must pass the same-origin check when cookie-authenticated. */
+export function isCsrfCheckedMethod(method: string): boolean {
+  return !SAFE_METHODS.has(method.toUpperCase());
+}
+
+/** An http(s) URL from an Origin/Referer value; null for "null", opaque, or unparsable values. */
+function parseHttpUrl(value: string): URL | null {
+  if (value === "" || value === "null") return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:" ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Host header → normalized host[:port] (lowercase, default port for `protocol` dropped), or null. */
+function normalizeHostHeader(host: string | null, protocol: string): string | null {
+  if (!host || !HOST_HEADER_RE.test(host)) return null;
+  try {
+    return new URL(`${protocol}//${host}`).host;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * SPEC §6 CSRF rule for cookie-authenticated writes. The request must carry an
+ * Origin header, or (only when Origin is absent) a Referer, whose origin:
+ * - equals APP_ORIGIN when that is configured, otherwise
+ * - has a host[:port] equal to the request's Host header (case-insensitive,
+ *   default ports normalized).
+ * `Origin: null`, unparsable or non-http(s) values, and a missing Host → false.
+ */
+export function isSameOriginRequest(request: Request): boolean {
+  const origin = request.headers.get("origin");
+  const source = origin !== null ? origin : request.headers.get("referer");
+  if (source === null) return false;
+  const url = parseHttpUrl(source);
+  if (!url) return false;
+
+  const { APP_ORIGIN } = getOriginEnv();
+  if (APP_ORIGIN !== null) return url.origin === APP_ORIGIN;
+
+  const host = normalizeHostHeader(request.headers.get("host"), url.protocol);
+  return host !== null && url.host === host;
+}
+
 export type RequireUserResult =
   | { ok: true; userId: string; via: "cookie" | "bearer" }
   | { ok: false; response: Response };
 
+async function bearerUser(request: Request, allowBearer: boolean | undefined): Promise<string | null> {
+  if (!allowBearer || !isBearerAllowedRoute(request.method, new URL(request.url).pathname)) return null;
+  return (await verifyBearer(request)) ? getShortcutEnv().DEFAULT_USER_ID : null;
+}
+
 /**
  * Route-handler auth gate (defense in depth behind proxy.ts).
- * Cookie first. The bearer token is honored only when `allowBearer` is true
- * AND the request matches isBearerAllowedRoute(); it resolves to DEFAULT_USER_ID.
+ * - Cookie first. A cookie-authenticated write (any method except GET/HEAD/
+ *   OPTIONS) must also pass isSameOriginRequest(); otherwise 403 forbidden.
+ * - The bearer token is honored only when `allowBearer` is true AND the request
+ *   matches isBearerAllowedRoute(); it resolves to DEFAULT_USER_ID and is exempt
+ *   from the same-origin check (iOS Shortcuts send no Origin). A request whose
+ *   cookie fails the same-origin check but that also carries a valid bearer on
+ *   an allowlisted route is authenticated by the bearer.
+ * - Neither → 401.
  */
 export async function requireUser(
   request: Request,
   options: { allowBearer?: boolean } = {},
 ): Promise<RequireUserResult> {
   const userId = await getCurrentUserId(request);
-  if (userId) return { ok: true, userId, via: "cookie" };
-
-  if (options.allowBearer && isBearerAllowedRoute(request.method, new URL(request.url).pathname)) {
-    if (await verifyBearer(request)) {
-      return { ok: true, userId: getShortcutEnv().DEFAULT_USER_ID, via: "bearer" };
+  if (userId) {
+    if (!isCsrfCheckedMethod(request.method) || isSameOriginRequest(request)) {
+      return { ok: true, userId, via: "cookie" };
     }
+    const viaBearer = await bearerUser(request, options.allowBearer);
+    if (viaBearer) return { ok: true, userId: viaBearer, via: "bearer" };
+    return { ok: false, response: forbiddenResponse() };
   }
+
+  const viaBearer = await bearerUser(request, options.allowBearer);
+  if (viaBearer) return { ok: true, userId: viaBearer, via: "bearer" };
   return { ok: false, response: unauthorizedResponse() };
 }

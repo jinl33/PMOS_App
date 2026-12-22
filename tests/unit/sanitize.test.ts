@@ -2,16 +2,23 @@ import { describe, expect, it } from "vitest";
 import { buildScenario, SCENARIO_NAMES, SYNTHETIC_CLINIC_NAME, SYNTHETIC_PHONE } from "@/db/scenarios";
 import {
   assertNoPii,
+  assertSanitizedPayload,
   buildScrubContext,
+  canonicalJson,
   findPii,
   FORBIDDEN_PAYLOAD_KEYS,
   PiiLeakError,
   PLACEHOLDERS,
   sanitizeDayContext,
   sanitizeNote,
+  sanitizeNoteSnippet,
   sanitizeWindowStats,
   scrubText,
+  SNIPPET_ELLIPSIS,
   toLlmRegimenSummary,
+  toSanitizedLlmPayload,
+  type SanitizedLlmPayload,
+  type SanitizedText,
   type ScrubContext,
 } from "@/lib/ai/sanitize";
 import {
@@ -1339,5 +1346,148 @@ describe("scrubText — performance guard", () => {
     scrubText(text, NO_CTX);
     findPii(text, NO_CTX);
     expect(performance.now() - start).toBeLessThan(100);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* M3: branded types, canonical JSON, payloads, note snippets          */
+/* ------------------------------------------------------------------ */
+
+describe("branded sanitized types (compile-time)", () => {
+  it("sanitize outputs are SanitizedText and still plain strings; raw values cannot pose as them", () => {
+    const text: SanitizedText = scrubText("Dr. Kim 010-1234-5678", NO_CTX);
+    const note: SanitizedText = sanitizeNote("  저녁 한약도 먹음  ", NO_CTX);
+    const plain: string = text;
+    expect(plain).toBe("Dr. [person] [phone]");
+    expect(note).toBe("저녁 한약도 먹음");
+    expect(typeof text).toBe("string");
+
+    // @ts-expect-error a raw string is not SanitizedText
+    const forgedText: SanitizedText = "raw note";
+    // @ts-expect-error a hand-built object is not a SanitizedLlmPayload
+    const forgedPayload: SanitizedLlmPayload = { json: "{}" };
+    expect([forgedText, forgedPayload]).toHaveLength(2);
+  });
+});
+
+describe("canonicalJson", () => {
+  it("sorts keys at every depth, keeps array order, and ignores insertion order", () => {
+    const a = { b: 1, a: { d: [3, { z: 1, y: 2 }], c: "x" } };
+    const b = { a: { c: "x", d: [3, { y: 2, z: 1 }] }, b: 1 };
+    expect(canonicalJson(a)).toBe('{"a":{"c":"x","d":[3,{"y":2,"z":1}]},"b":1}');
+    expect(canonicalJson(b)).toBe(canonicalJson(a));
+    expect(canonicalJson([2, 1])).not.toBe(canonicalJson([1, 2]));
+  });
+
+  it("is a JSON round-trip: -0 → 0, NaN → null, undefined dropped, toJSON applied", () => {
+    const withToJson = { toJSON: () => ({ k: "v" }) };
+    expect(canonicalJson({ n: -0, m: NaN, u: undefined, t: withToJson, list: [-0] })).toBe(
+      '{"list":[0],"m":null,"n":0,"t":{"k":"v"}}',
+    );
+    expect(Object.is(JSON.parse(canonicalJson({ n: -0 })).n, -0)).toBe(false);
+    expect(canonicalJson("x")).toBe('"x"');
+    expect(canonicalJson(null)).toBe("null");
+  });
+
+  it('keeps a "__proto__" key as data', () => {
+    expect(canonicalJson(JSON.parse('{"__proto__":{"x":1},"a":2}'))).toBe('{"__proto__":{"x":1},"a":2}');
+  });
+
+  it("throws TypeError for values JSON cannot represent", () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expect(() => canonicalJson(undefined)).toThrow(TypeError);
+    expect(() => canonicalJson(() => 1)).toThrow(TypeError);
+    expect(() => canonicalJson(cyclic)).toThrow(TypeError);
+    expect(() => canonicalJson({ big: BigInt(1) })).toThrow(TypeError);
+  });
+});
+
+describe("toSanitizedLlmPayload / assertSanitizedPayload", () => {
+  it("brands canonical JSON of the value, frozen", () => {
+    const payload = toSanitizedLlmPayload({ z: -0, task: "parse_note", note: "저녁 한약도 먹음" }, CLINIC_CTX);
+    expect(payload.json).toBe('{"note":"저녁 한약도 먹음","task":"parse_note","z":0}');
+    expect(Object.isFrozen(payload)).toBe(true);
+    expect(Object.keys(payload)).toEqual(["json"]);
+    expect(() => assertSanitizedPayload(payload)).not.toThrow();
+  });
+
+  it.each([
+    ["a phone number", { note: "call 010-1234-5678" }, ["phone"]],
+    ["a stored clinic name (via ctx)", { noteSnippets: [{ date: "2026-11-30", text: "가상 테스트 한의원 다녀옴" }] }, ["known_clinic"]],
+    ["a forbidden key", { notes: "fine text" }, ["forbidden_key:notes"]],
+    ["an epoch timestamp (seconds)", { createdAt: 1764500000 }, ["phone"]],
+  ])("throws PiiLeakError (categories only) for %s", (_label, value, categories) => {
+    let error: unknown;
+    try {
+      toSanitizedLlmPayload(value, CLINIC_CTX);
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(PiiLeakError);
+    expect((error as PiiLeakError).categories).toEqual(categories);
+    expect((error as Error).message).not.toMatch(/010-1234-5678|가상|fine text|1764500000/u);
+  });
+
+  it("throws TypeError for a value that is not JSON-serializable", () => {
+    expect(() => toSanitizedLlmPayload(undefined, NO_CTX)).toThrow(TypeError);
+  });
+
+  it("rejects a look-alike payload that toSanitizedLlmPayload did not build", () => {
+    const forged = Object.freeze({ json: '{"note":"hi"}' }) as unknown as SanitizedLlmPayload;
+    expect(() => assertSanitizedPayload(forged)).toThrow(PiiLeakError);
+    try {
+      assertSanitizedPayload(forged);
+    } catch (err) {
+      expect((err as PiiLeakError).categories).toEqual(["unverified_payload"]);
+    }
+  });
+
+  it("re-checks with a copy of the build-time context (later ctx mutation has no effect)", () => {
+    const names = ["Other Clinic Name"];
+    const ctx: ScrubContext = { clinicNames: names };
+    const payload = toSanitizedLlmPayload({ note: "Sunny Clinic visit" }, ctx);
+    names.push("Sunny Clinic");
+    expect(() => assertSanitizedPayload(payload)).not.toThrow();
+    const noNames = toSanitizedLlmPayload({ note: "plain" }, {});
+    expect(() => assertSanitizedPayload(noNames)).not.toThrow();
+  });
+});
+
+describe("sanitizeNoteSnippet", () => {
+  it("returns sanitizeNote unchanged when it fits", () => {
+    const raw = `  ${SYNTHETIC_CLINIC_NAME} 다녀옴,\n 저녁 한약도 먹음 `;
+    expect(sanitizeNoteSnippet(raw, CLINIC_CTX, 280)).toBe(sanitizeNote(raw, CLINIC_CTX));
+    expect(sanitizeNoteSnippet("abc", NO_CTX, 3)).toBe("abc");
+  });
+
+  it.each<[label: string, raw: string, max: number, expected: string, ctx?: ScrubContext]>([
+    ["cuts at the last space (whole words) and appends an ellipsis", "aaa bbb ccc ddd eee", 12, "aaa bbb ccc…"],
+    ["hard-cuts when the last space would waste over half the budget", `a ${"b".repeat(30)}`, 10, "a bbbbbbb…"],
+    ["never splits a surrogate pair", "😀".repeat(10), 6, "😀😀…"],
+    ["never cuts inside a placeholder", `가나${SYNTHETIC_CLINIC_NAME}다라마`, 7, "가나…", CLINIC_CTX],
+    ["keeps a whole placeholder before a hard cut", `${SYNTHETIC_CLINIC_NAME}가나다라마바사아자`, 12, "[clinic]가나다…", CLINIC_CTX],
+    ["ignores a placeholder after a hard cut", `가나다라마바사아자차${SYNTHETIC_CLINIC_NAME}`, 6, "가나다라마…", CLINIC_CTX],
+    ["re-scrubs a prefix that forms a new PII shape", "1588-1234 ~ 1600 range note", 12, "[phone] ~…"],
+    ["shrinks again when the re-scrub grows the text", "ab.krill", 6, "ab.k…"],
+    ["degrades to the ellipsis alone", "ab.krill", 1, SNIPPET_ELLIPSIS],
+  ])("%s", (_label, raw, max, expected, ctx = NO_CTX) => {
+    const out = sanitizeNoteSnippet(raw, ctx, max);
+    expect(out).toBe(expected);
+    expect(out.length).toBeLessThanOrEqual(max);
+    expect(findPii(out, ctx)).toEqual([]);
+  });
+
+  it("caps long seed-like notes at the budget without leaking", () => {
+    const raw = `${SYNTHETIC_CLINIC_NAME} 원장님 Dr. Kim ${SYNTHETIC_PHONE} `.repeat(40);
+    const out = sanitizeNoteSnippet(raw, CLINIC_CTX, 280);
+    expect(out.length).toBeLessThanOrEqual(280);
+    expect(out.endsWith(SNIPPET_ELLIPSIS)).toBe(true);
+    expect(findPii(out, CLINIC_CTX)).toEqual([]);
+    expect(out).not.toContain(SYNTHETIC_CLINIC_NAME);
+  });
+
+  it.each([0, -1, 2.5, Number.NaN])("rejects maxChars %s", (max) => {
+    expect(() => sanitizeNoteSnippet("note", NO_CTX, max)).toThrow(RangeError);
   });
 });

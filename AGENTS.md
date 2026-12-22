@@ -63,7 +63,7 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - DB → DTO mapping: DATE columns are `YYYY-MM-DD` strings; TIMESTAMPTZ columns come back as JS `Date` → serialize with `toISOString()`. `regimens.focus_tags` and `regimens.is_baseline_pill_stop` are nullable in SQL → coalesce to `[]` / `false`.
 - `db:seed` refuses non-localhost hosts unless `--allow-remote` is passed. Never pass it against production.
 - Every `daily_logs` write sets `updated_at = now()` explicitly (brief cache depends on it; there is no trigger).
-- Cookie-authenticated mutations (POST/PUT/PATCH/DELETE) must also pass a same-origin check (`Origin` or `Sec-Fetch-Site`) as CSRF defense beyond SameSite=Lax. Bearer requests are exempt.
+- Cookie-authenticated mutations (POST/PUT/PATCH/DELETE) must also pass a same-origin check (`Origin`, or `Referer` only when Origin is absent; compared to APP_ORIGIN or the request host; else 403 `forbidden`) as CSRF defense beyond SameSite=Lax. Bearer requests on the 3 allowlisted routes are exempt. Set APP_ORIGIN behind any proxy that rewrites Host.
 - Unknown `/api/*` paths return ApiError JSON 404 (catch-all route, M3).
 - Apple Shortcuts must send "Request Body: JSON" (`Content-Type: application/json`); form bodies get 415. Document this in the M3 Shortcut setup notes.
 - Brief cache comparison (M3): compare canonical JSON (sorted keys, after a JSON round-trip) of fresh vs stored WindowStats; the rounding helper normalizes `-0` to `0`.

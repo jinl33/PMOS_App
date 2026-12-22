@@ -67,6 +67,22 @@ export const PLACEHOLDERS = {
   link: "[link]",
 } as const;
 
+/**
+ * Compile-time brands (AGENTS.md M3). Only this module produces them, so a raw
+ * string or a hand-built object can never reach lib/ai/provider.ts. The brand
+ * symbol exists only at the type level: values stay plain strings / objects.
+ */
+declare const SANITIZED: unique symbol;
+/** Text that went through scrubText / sanitizeNote / sanitizeNoteSnippet. Still assignable to string. */
+export type SanitizedText = string & { readonly [SANITIZED]: "text" };
+/** Canonical JSON (sorted keys, JSON round-trip) that passed assertNoPii. Built only by toSanitizedLlmPayload. */
+export interface SanitizedLlmPayload {
+  readonly [SANITIZED]: "payload";
+  readonly json: string;
+}
+
+const asSanitized = (text: string) => text as SanitizedText;
+
 export interface ScrubContext {
   /** Exact strings always redacted as [clinic] (e.g., regimens.clinic_name values). */
   clinicNames?: readonly string[];
@@ -109,9 +125,9 @@ export interface LlmDayContext {
   /** mood scrubbed; unknown keys dropped. */
   bodySignals: BodySignals;
   /** each entry scrubbed. */
-  supplementsTaken: string[];
+  supplementsTaken: SanitizedText[];
   /** rawNote via sanitizeNote; null if empty. */
-  priorNote: string | null;
+  priorNote: SanitizedText | null;
 }
 
 /** Thrown by assertNoPii. The message lists categories only, never values. */
@@ -837,8 +853,8 @@ export function buildScrubContext(
 }
 
 /** Redacts PII from free text. Deterministic and idempotent. Pass `{}` when no names apply. */
-export function scrubText(text: string, ctx: ScrubContext): string {
-  return scrubCompiled(text, compileContext(ctx));
+export function scrubText(text: string, ctx: ScrubContext): SanitizedText {
+  return asSanitized(scrubCompiled(text, compileContext(ctx)));
 }
 
 const collapseWhitespace = (text: string) => text.replace(/\s+/gu, " ").trim();
@@ -903,8 +919,108 @@ function sanitizeNoteCompiled(rawNote: string, ctx: CompiledContext): string {
 }
 
 /** Alias with note-specific trimming: collapse runs of whitespace, trim, cap at RAW_NOTE_MAX_CHARS. */
-export function sanitizeNote(rawNote: string, ctx: ScrubContext): string {
-  return sanitizeNoteCompiled(rawNote, compileContext(ctx));
+export function sanitizeNote(rawNote: string, ctx: ScrubContext): SanitizedText {
+  return asSanitized(sanitizeNoteCompiled(rawNote, compileContext(ctx)));
+}
+
+export const SNIPPET_ELLIPSIS = "…";
+/** Placeholder spans in scrubbed text ("[clinic]", "[phone]", …); a snippet cut never lands inside one. */
+const PLACEHOLDER_SPAN_RE = new RegExp(MASK_RE.source, "gu");
+
+/**
+ * Cut index for a snippet of at most `limit` UTF-16 units: the last space at
+ * or before `limit` when it keeps at least half of the budget (whole words);
+ * otherwise `limit` itself, moved back so it never splits a surrogate pair or
+ * a placeholder. Either way the caller re-scrubs the cut text.
+ */
+function snippetCut(text: string, limit: number): number {
+  const space = text.lastIndexOf(" ", limit);
+  if (space > 0 && space >= limit / 2) return space;
+  let cut = limit;
+  const last = text.charCodeAt(cut - 1);
+  if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+  for (const m of text.matchAll(PLACEHOLDER_SPAN_RE)) {
+    if (m.index < cut && m.index + m[0].length > cut) cut = m.index;
+  }
+  return cut;
+}
+
+/**
+ * sanitizeNote, then (if longer than `maxChars`) cut on a safe boundary with a
+ * trailing "…", then scrubbed again: a prefix can form a PII shape the full
+ * text did not have ("1588-1234 ~ 1600" → "1588-1234…"). A re-scrub can make
+ * the text longer ("ab.kr…" → "[link]…"), so the cut shrinks until it fits.
+ * Deterministic; the result is at most `maxChars` units and passes findPii.
+ */
+export function sanitizeNoteSnippet(rawNote: string, ctx: ScrubContext, maxChars: number): SanitizedText {
+  if (!Number.isInteger(maxChars) || maxChars < 1) {
+    throw new RangeError("sanitizeNoteSnippet: maxChars must be a positive integer");
+  }
+  const c = compileContext(ctx);
+  const full = sanitizeNoteCompiled(rawNote, c);
+  if (full.length <= maxChars) return asSanitized(full);
+  let limit = maxChars - SNIPPET_ELLIPSIS.length;
+  for (;;) {
+    const cut = snippetCut(full, limit);
+    const out = collapseWhitespace(scrubCompiled(full.slice(0, cut).trimEnd() + SNIPPET_ELLIPSIS, c));
+    if (out.length <= maxChars) return asSanitized(out);
+    limit = cut - 1;
+  }
+}
+
+/** Deep copy with object keys in code-point order. Null-prototype objects keep a "__proto__" key as data. */
+function sortKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortKeys);
+  if (value === null || typeof value !== "object") return value;
+  const out = Object.create(null) as Record<string, unknown>;
+  const source = value as Record<string, unknown>;
+  for (const key of Object.keys(source).sort()) out[key] = sortKeys(source[key]);
+  return out;
+}
+
+/**
+ * Canonical JSON: JSON round-trip (drops undefined / functions, applies
+ * toJSON, turns -0 into 0, non-finite numbers into null), then object keys
+ * sorted at every depth. Array order is kept. Same data → same string,
+ * whatever the key insertion order. Throws TypeError for values JSON cannot
+ * represent (top-level undefined, cycles, BigInt).
+ */
+export function canonicalJson(value: unknown): string {
+  const text = JSON.stringify(value);
+  if (text === undefined) throw new TypeError("canonicalJson: value is not JSON-serializable");
+  return JSON.stringify(sortKeys(JSON.parse(text)));
+}
+
+/** Payloads built here → the ScrubContext they were checked with (runtime half of the brand). */
+const PAYLOAD_CONTEXTS = new WeakMap<object, ScrubContext>();
+
+/**
+ * The only way to build a provider payload: canonical JSON of `value`, checked
+ * by assertNoPii (with `ctx`) on exactly what will be sent. The result is
+ * frozen. Throws PiiLeakError (categories only) or TypeError (not
+ * JSON-serializable).
+ */
+export function toSanitizedLlmPayload(value: unknown, ctx: ScrubContext): SanitizedLlmPayload {
+  const json = canonicalJson(value);
+  assertNoPii(JSON.parse(json), ctx);
+  const payload = Object.freeze({ json });
+  PAYLOAD_CONTEXTS.set(payload, {
+    clinicNames: [...(ctx.clinicNames ?? [])],
+    personNames: [...(ctx.personNames ?? [])],
+  });
+  return payload as unknown as SanitizedLlmPayload;
+}
+
+/**
+ * Re-runs assertNoPii on exactly `payload.json` with the ScrubContext it was
+ * built with (lib/ai/provider.ts calls this right before every provider call).
+ * A look-alike object that toSanitizedLlmPayload did not build (e.g. a cast) is
+ * rejected with PiiLeakError(["unverified_payload"]).
+ */
+export function assertSanitizedPayload(payload: SanitizedLlmPayload): void {
+  const ctx = PAYLOAD_CONTEXTS.get(payload);
+  if (ctx === undefined) throw new PiiLeakError(["unverified_payload"]);
+  assertNoPii(JSON.parse(payload.json), ctx);
 }
 
 function summarizeRegimen(regimen: RegimenSummary, ctx: CompiledContext): RegimenSummary {
@@ -1029,8 +1145,8 @@ export function sanitizeDayContext(log: DailyLog | null, ctx: ScrubContext): Llm
     cycleSignal: log.cycleSignal,
     energyLevel: log.energyLevel,
     bodySignals: sanitizeBodySignals(log.bodySignals, c),
-    supplementsTaken: log.supplementsTaken.map((s) => scrubCompiled(s, c)),
-    priorNote: sanitizeNoteCompiled(log.rawNote ?? "", c) || null,
+    supplementsTaken: log.supplementsTaken.map((s) => asSanitized(scrubCompiled(s, c))),
+    priorNote: asSanitized(sanitizeNoteCompiled(log.rawNote ?? "", c)) || null,
   };
 }
 

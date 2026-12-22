@@ -5,6 +5,7 @@ import { NextRequest } from "next/server";
 import { vi } from "vitest";
 
 export const ORIGIN = "http://localhost:3000";
+export const HOST = "localhost:3000";
 export const USER = "00000000-0000-0000-0000-000000000001";
 export const PASSCODE = "correct horse battery staple";
 export const SESSION_SECRET = "f".repeat(64);
@@ -25,6 +26,8 @@ export interface RequestOptions {
   contentType?: string | null;
   body?: string;
   headers?: Record<string, string>;
+  /** Sends `Origin: ORIGIN` and `Host: HOST`, as a same-origin browser fetch would. */
+  sameOrigin?: boolean;
 }
 
 export function makeRequest(path: string, opts: RequestOptions = {}): NextRequest {
@@ -32,6 +35,10 @@ export function makeRequest(path: string, opts: RequestOptions = {}): NextReques
   if (opts.cookie !== undefined) headers.set("cookie", opts.cookie);
   if (opts.bearer !== undefined) headers.set("authorization", `Bearer ${opts.bearer}`);
   if (opts.contentType) headers.set("content-type", opts.contentType);
+  if (opts.sameOrigin) {
+    headers.set("origin", ORIGIN);
+    headers.set("host", HOST);
+  }
   return new NextRequest(`${ORIGIN}${path}`, {
     method: opts.method ?? "GET",
     headers,

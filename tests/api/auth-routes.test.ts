@@ -3,7 +3,17 @@ import { POST as login } from "@/app/api/auth/login/route";
 import { POST as logout } from "@/app/api/auth/logout/route";
 import { GET as today } from "@/app/api/today/route";
 import { createSessionToken, SESSION_COOKIE_NAME, verifySessionToken } from "@/lib/auth/session";
-import { jsonRequest, makeRequest, PASSCODE, SHORTCUT_TOKEN, stubAuthEnv, USER } from "./helpers";
+import { TodayResponseSchema, type Regimen } from "@/lib/domain/types";
+import { getLog, listLogsUpTo, listRegimens } from "@/lib/server/repo";
+import { HOST, jsonRequest, makeRequest, PASSCODE, SHORTCUT_TOKEN, stubAuthEnv, USER } from "./helpers";
+
+// The unit project has no database: GET /api/today reads through a mocked repo here.
+// Real-DB coverage lives in tests/integration.
+vi.mock("@/lib/server/repo", () => ({
+  getLog: vi.fn(async () => null),
+  listLogsUpTo: vi.fn(async () => []),
+  listRegimens: vi.fn(async () => []),
+}));
 
 let cookie: string;
 
@@ -125,8 +135,8 @@ describe("POST /api/auth/login", () => {
 });
 
 describe("POST /api/auth/logout", () => {
-  it("clears the cookie for a signed-in user", async () => {
-    const res = await logout(makeRequest("/api/auth/logout", { method: "POST", cookie }));
+  it("clears the cookie for a signed-in user (same-origin)", async () => {
+    const res = await logout(makeRequest("/api/auth/logout", { method: "POST", cookie, sameOrigin: true }));
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toEqual({ ok: true });
     const { header, value } = sessionCookieFrom(res);
@@ -141,15 +151,63 @@ describe("POST /api/auth/logout", () => {
     await expectApiError(res, 401, "unauthorized");
     expect(res.headers.get("set-cookie")).toBeNull();
   });
+
+  it("returns 403 forbidden for a cookie POST without Origin or Referer (CSRF)", async () => {
+    const res = await logout(makeRequest("/api/auth/logout", { method: "POST", cookie, headers: { host: HOST } }));
+    await expectApiError(res, 403, "forbidden");
+    expect(res.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("returns 403 forbidden for a cookie POST from a cross-site Origin", async () => {
+    const res = await logout(
+      makeRequest("/api/auth/logout", {
+        method: "POST",
+        cookie,
+        headers: { host: HOST, origin: "https://evil.example" },
+      }),
+    );
+    await expectApiError(res, 403, "forbidden");
+    expect(res.headers.get("set-cookie")).toBeNull();
+  });
 });
 
-describe("GET /api/today (M1 stub)", () => {
+describe("GET /api/today (auth + wiring, mocked repo)", () => {
   it("returns 401 without auth", async () => {
     await expectApiError(await today(makeRequest("/api/today")), 401, "unauthorized");
   });
 
-  it("returns 501 not_implemented with a valid cookie", async () => {
-    await expectApiError(await today(makeRequest("/api/today", { cookie })), 501, "not_implemented");
+  it("returns 200 TodayResponse with a valid cookie, computing the count from the repo data", async () => {
+    const pill: Regimen = {
+      id: "0b7a1f4e-2c3d-4e5f-8a9b-0c1d2e3f4a5b",
+      type: "western_med",
+      label: "Oral Contraceptive (Stopped)",
+      clinicName: null,
+      focusTags: [],
+      startedAt: "2025-01-01",
+      endedAt: "2026-10-02",
+      isBaselinePillStop: true,
+      notes: null,
+      createdAt: "2025-01-01T00:00:00.000Z",
+    };
+    vi.mocked(listRegimens).mockResolvedValueOnce([pill]);
+
+    const res = await today(makeRequest("/api/today?date=2026-12-01", { cookie }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const body = TodayResponseSchema.parse(await res.json());
+    expect(body).toMatchObject({
+      date: "2026-12-01",
+      log: null,
+      activeRegimens: [],
+      amenorrheaState: { anchorType: "pill_stop", anchorDate: "2026-10-02", daysWithoutNaturalBleed: 60 },
+      headerRegimenLabel: null,
+    });
+    expect(getLog).toHaveBeenCalledWith(USER, "2026-12-01");
+    expect(listLogsUpTo).toHaveBeenCalledWith(USER, "2026-12-01");
+  });
+
+  it("returns 400 for an invalid ?date", async () => {
+    await expectApiError(await today(makeRequest("/api/today?date=9999-99-99", { cookie })), 400, "validation_error");
   });
 
   it("returns 401 with a valid Shortcut bearer (cookie-only route)", async () => {

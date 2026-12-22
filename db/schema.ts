@@ -102,6 +102,8 @@ export const generatedBriefs = pgTable(
     contentMd: text("content_md").notNull(),
     modelUsed: text("model_used").notNull(),
     createdAt: createdAt(),
+    /** 002_brief_input_digest.sql: sha256 cache digest (SPEC §5.2); null rows are never reused. */
+    inputDigest: text("input_digest"),
   },
   (t) => [
     check(

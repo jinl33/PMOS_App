@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   constantTimeEqual,
   createSessionToken,
+  forbiddenResponse,
   isBearerAllowedRoute,
+  isCsrfCheckedMethod,
+  isSameOriginRequest,
   requireUser,
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE_SECONDS,
@@ -49,12 +52,18 @@ async function signRaw(payload: unknown, secret = SECRET_A, passcode = PASSCODE_
 const iat = Math.floor(NOW / 1000);
 const validPayload = { v: 1, uid: USER, iat, exp: iat + SESSION_MAX_AGE_SECONDS };
 
-function request(path: string, init: { method?: string; cookie?: string; authorization?: string } = {}): Request {
-  const headers = new Headers();
+function request(
+  path: string,
+  init: { method?: string; cookie?: string; authorization?: string; headers?: Record<string, string> } = {},
+): Request {
+  const headers = new Headers(init.headers);
   if (init.cookie !== undefined) headers.set("cookie", init.cookie);
   if (init.authorization !== undefined) headers.set("authorization", init.authorization);
   return new Request(`http://localhost:3000${path}`, { method: init.method ?? "GET", headers });
 }
+
+/** Origin + Host of a same-origin browser request to http://localhost:3000. */
+const SAME_ORIGIN = { origin: "http://localhost:3000", host: "localhost:3000" };
 
 beforeEach(() => {
   vi.stubEnv("SESSION_SECRET", SECRET_A);
@@ -389,10 +398,24 @@ describe("requireUser", () => {
   it("prefers the cookie when both cookie and bearer are present", async () => {
     const token = await createSessionToken(USER);
     const result = await requireUser(
-      request("/api/logs/2026-12-01", { method: "PUT", cookie: `${SESSION_COOKIE_NAME}=${token}`, authorization: bearer }),
+      request("/api/logs/2026-12-01", {
+        method: "PUT",
+        cookie: `${SESSION_COOKIE_NAME}=${token}`,
+        authorization: bearer,
+        headers: SAME_ORIGIN,
+      }),
       { allowBearer: true },
     );
     expect(result).toMatchObject({ ok: true, via: "cookie" });
+  });
+
+  it("falls back to a valid bearer when a cookie write fails the same-origin check", async () => {
+    const token = await createSessionToken(USER);
+    const result = await requireUser(
+      request("/api/logs/2026-12-01", { method: "PUT", cookie: `${SESSION_COOKIE_NAME}=${token}`, authorization: bearer }),
+      { allowBearer: true },
+    );
+    expect(result).toEqual({ ok: true, userId: USER, via: "bearer" });
   });
 
   it("accepts the bearer only with allowBearer on an allowlisted route", async () => {
@@ -435,5 +458,165 @@ describe("requireUser", () => {
 
     vi.stubEnv("SESSION_SECRET", SECRET_B);
     await expect401(await requireUser(request("/api/today", { cookie: `${SESSION_COOKIE_NAME}=${token}` })));
+  });
+});
+
+describe("CSRF same-origin check (SPEC §6)", () => {
+  const cookieFor = async () => `${SESSION_COOKIE_NAME}=${await createSessionToken(USER)}`;
+  const bearer = `Bearer ${SHORTCUT_TOKEN}`;
+
+  async function expect403(result: Awaited<ReturnType<typeof requireUser>>) {
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.response.status).toBe(403);
+    expect(result.response.headers.get("cache-control")).toBe("no-store");
+    await expect(result.response.json()).resolves.toEqual({
+      error: { code: "forbidden", message: expect.any(String) },
+    });
+  }
+
+  it("checks every method except GET, HEAD and OPTIONS", () => {
+    for (const method of ["POST", "PUT", "PATCH", "DELETE", "patch", "PROPFIND"]) {
+      expect(isCsrfCheckedMethod(method)).toBe(true);
+    }
+    for (const method of ["GET", "HEAD", "OPTIONS", "get"]) expect(isCsrfCheckedMethod(method)).toBe(false);
+  });
+
+  it.each(["POST", "PUT", "PATCH", "DELETE"])("allows a cookie %s with a matching Origin", async (method) => {
+    const result = await requireUser(
+      request("/api/regimens", { method, cookie: await cookieFor(), headers: SAME_ORIGIN }),
+    );
+    expect(result).toEqual({ ok: true, userId: USER, via: "cookie" });
+  });
+
+  it.each(["POST", "PUT", "PATCH", "DELETE"])("rejects a cookie %s with neither Origin nor Referer", async (method) => {
+    await expect403(
+      await requireUser(request("/api/regimens", { method, cookie: await cookieFor(), headers: { host: "localhost:3000" } })),
+    );
+  });
+
+  it.each([
+    ["cross-site", "https://evil.example"],
+    ["same host, other port", "http://localhost:4000"],
+    ["subdomain", "http://app.localhost:3000"],
+    ["null (sandboxed / privacy-sensitive)", "null"],
+    ["unparsable", "not a url"],
+    ["empty", ""],
+    ["non-http scheme", "chrome-extension://abcdef"],
+    ["two origins", "http://localhost:3000, http://evil.example"],
+  ])("rejects a cookie POST with Origin: %s", async (_label, origin) => {
+    await expect403(
+      await requireUser(
+        request("/api/regimens", { method: "POST", cookie: await cookieFor(), headers: { host: "localhost:3000", origin } }),
+      ),
+    );
+  });
+
+  it("does not fall back to Referer when a bad Origin is present", async () => {
+    await expect403(
+      await requireUser(
+        request("/api/regimens", {
+          method: "POST",
+          cookie: await cookieFor(),
+          headers: { host: "localhost:3000", origin: "null", referer: "http://localhost:3000/settings" },
+        }),
+      ),
+    );
+  });
+
+  it("accepts a same-origin Referer when Origin is absent", async () => {
+    const result = await requireUser(
+      request("/api/regimens", {
+        method: "POST",
+        cookie: await cookieFor(),
+        headers: { host: "localhost:3000", referer: "http://localhost:3000/settings?tab=regimens" },
+      }),
+    );
+    expect(result).toMatchObject({ ok: true, via: "cookie" });
+  });
+
+  it("rejects a cross-site or unparsable Referer when Origin is absent", async () => {
+    for (const referer of ["https://evil.example/page", "::::"]) {
+      await expect403(
+        await requireUser(
+          request("/api/regimens", { method: "POST", cookie: await cookieFor(), headers: { host: "localhost:3000", referer } }),
+        ),
+      );
+    }
+  });
+
+  it("compares host[:port] case-insensitively and normalizes default ports", () => {
+    const post = (headers: Record<string, string>) => request("/api/regimens", { method: "POST", headers });
+    expect(isSameOriginRequest(post({ host: "LOCALHOST:3000", origin: "http://localhost:3000" }))).toBe(true);
+    expect(isSameOriginRequest(post({ host: "pmos.example", origin: "https://PMOS.example" }))).toBe(true);
+    expect(isSameOriginRequest(post({ host: "pmos.example:443", origin: "https://pmos.example" }))).toBe(true);
+    expect(isSameOriginRequest(post({ host: "pmos.example:8443", origin: "https://pmos.example" }))).toBe(false);
+  });
+
+  it("rejects a missing or malformed Host header when APP_ORIGIN is not set", () => {
+    const post = (headers: Record<string, string>) => request("/api/regimens", { method: "POST", headers });
+    expect(isSameOriginRequest(post({ origin: "http://localhost:3000" }))).toBe(false);
+    expect(isSameOriginRequest(post({ host: "localhost:3000@evil.example", origin: "http://localhost:3000" }))).toBe(false);
+    expect(isSameOriginRequest(post({ host: "localhost:3000/x", origin: "http://localhost:3000" }))).toBe(false);
+  });
+
+  it("uses APP_ORIGIN when pinned: exact origin match only, Host ignored", async () => {
+    vi.stubEnv("APP_ORIGIN", "https://pmos.example");
+    const cookie = await cookieFor();
+    const ok = await requireUser(
+      request("/api/regimens", { method: "POST", cookie, headers: { host: "internal:8080", origin: "https://pmos.example" } }),
+    );
+    expect(ok).toMatchObject({ ok: true, via: "cookie" });
+
+    const viaReferer = await requireUser(
+      request("/api/regimens", { method: "POST", cookie, headers: { referer: "https://pmos.example/settings" } }),
+    );
+    expect(viaReferer).toMatchObject({ ok: true, via: "cookie" });
+
+    // Matching the Host header is not enough once APP_ORIGIN is set.
+    await expect403(
+      await requireUser(
+        request("/api/regimens", { method: "POST", cookie, headers: { host: "localhost:3000", origin: "http://localhost:3000" } }),
+      ),
+    );
+    await expect403(
+      await requireUser(
+        request("/api/regimens", { method: "POST", cookie, headers: { origin: "http://pmos.example" } }),
+      ),
+    );
+  });
+
+  it("exempts GET and HEAD cookie requests", async () => {
+    const cookie = await cookieFor();
+    for (const method of ["GET", "HEAD"]) {
+      await expect(requireUser(request("/api/today", { method, cookie }))).resolves.toMatchObject({ ok: true, via: "cookie" });
+    }
+  });
+
+  it("exempts bearer requests on allowlisted routes (Shortcuts send no Origin)", async () => {
+    await expect(
+      requireUser(request("/api/logs/2026-12-01", { method: "PUT", authorization: bearer }), { allowBearer: true }),
+    ).resolves.toEqual({ ok: true, userId: USER, via: "bearer" });
+    await expect(
+      requireUser(request("/api/logs/quick", { method: "POST", authorization: bearer, headers: { origin: "null" } }), {
+        allowBearer: true,
+      }),
+    ).resolves.toMatchObject({ ok: true, via: "bearer" });
+  });
+
+  it("returns 403 (not bearer) for a failing cookie write when the route does not allow the bearer", async () => {
+    await expect403(
+      await requireUser(
+        request("/api/regimens", { method: "POST", cookie: await cookieFor(), authorization: bearer }),
+        { allowBearer: true },
+      ),
+    );
+  });
+
+  it("forbiddenResponse() is a 403 ApiError with no-store", async () => {
+    const res = forbiddenResponse("nope");
+    expect(res.status).toBe(403);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    await expect(res.json()).resolves.toEqual({ error: { code: "forbidden", message: "nope" } });
   });
 });

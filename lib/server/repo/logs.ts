@@ -1,0 +1,142 @@
+/**
+ * daily_logs repository. Every query is scoped by `userId`; every write sets
+ * updated_at = now() explicitly (the brief cache depends on it; no trigger).
+ *
+ * Wave 2 adds appendRawNote / applyParsedMerge here (POST /api/parse-note).
+ */
+import { and, asc, eq, gte, lte, sql } from "drizzle-orm";
+import type { PgInsertValue, PgUpdateSetSource } from "drizzle-orm/pg-core";
+import { getDb, withTransaction, type Db, type DbTransaction } from "@/db";
+import { dailyLogs, type NewDailyLogRow } from "@/db/schema";
+import {
+  HAN_YAK_MAX_DOSES,
+  type BodySignals,
+  type DailyLog,
+  type DailyLogPatch,
+  type IsoDate,
+} from "@/lib/domain/types";
+import { toDailyLogDto } from "./mappers";
+
+const logKey = (userId: string, date: IsoDate) => and(eq(dailyLogs.userId, userId), eq(dailyLogs.logDate, date));
+
+/** The day's log, or null when nothing was logged. */
+export async function getLog(userId: string, date: IsoDate): Promise<DailyLog | null> {
+  const rows = await getDb().select().from(dailyLogs).where(logKey(userId, date)).limit(1);
+  return rows[0] ? toDailyLogDto(rows[0]) : null;
+}
+
+/** Logs with from <= log_date <= to, ascending by date. Range limits are the caller's job. */
+export async function listLogsInRange(userId: string, from: IsoDate, to: IsoDate): Promise<DailyLog[]> {
+  const rows = await getDb()
+    .select()
+    .from(dailyLogs)
+    .where(and(eq(dailyLogs.userId, userId), gte(dailyLogs.logDate, from), lte(dailyLogs.logDate, to)))
+    .orderBy(asc(dailyLogs.logDate));
+  return rows.map(toDailyLogDto);
+}
+
+/** Every log with log_date <= date, ascending (anchor resolution and WindowStats). */
+export async function listLogsUpTo(userId: string, date: IsoDate): Promise<DailyLog[]> {
+  const rows = await getDb()
+    .select()
+    .from(dailyLogs)
+    .where(and(eq(dailyLogs.userId, userId), lte(dailyLogs.logDate, date)))
+    .orderBy(asc(dailyLogs.logDate));
+  return rows.map(toDailyLogDto);
+}
+
+/** Every log of the user, ascending (export). */
+export async function listAllLogs(userId: string, db: Db | DbTransaction = getDb()): Promise<DailyLog[]> {
+  const rows = await db
+    .select()
+    .from(dailyLogs)
+    .where(eq(dailyLogs.userId, userId))
+    .orderBy(asc(dailyLogs.logDate));
+  return rows.map(toDailyLogDto);
+}
+
+/** Split a body_signals patch into keys to set (non-null) and keys to delete (null). */
+function splitBodySignalsPatch(patch: NonNullable<DailyLogPatch["bodySignals"]>) {
+  const set: Record<string, unknown> = {};
+  const remove: string[] = [];
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    if (value === null) remove.push(key);
+    else set[key] = value;
+  }
+  return { set: set as BodySignals, remove };
+}
+
+/**
+ * Upsert one day's check-in fields in a single INSERT … ON CONFLICT statement.
+ * - absent field → unchanged; present field → absolute set (null clears).
+ *   hanYakDoses 0/1/2 therefore overwrites a stored 3.
+ * - bodySignals merges per key: `(stored || set) - removed keys`.
+ * - supplementsTaken replaces the whole array.
+ * - updated_at = now() always; a missing row is created (cycle_signal defaults to 'none').
+ */
+export async function upsertLogPatch(userId: string, date: IsoDate, patch: DailyLogPatch): Promise<DailyLog> {
+  // New rows get created_at/updated_at = now() from the column defaults.
+  const fields: Partial<NewDailyLogRow> = {};
+  if (patch.hanYakDoses !== undefined) fields.hanYakDoses = patch.hanYakDoses;
+  if (patch.cycleSignal !== undefined) fields.cycleSignal = patch.cycleSignal;
+  if (patch.energyLevel !== undefined) fields.energyLevel = patch.energyLevel;
+  if (patch.supplementsTaken !== undefined) fields.supplementsTaken = patch.supplementsTaken;
+  if (patch.rawNote !== undefined) fields.rawNote = patch.rawNote;
+  if (patch.userVerified !== undefined) fields.userVerified = patch.userVerified;
+
+  const insert: PgInsertValue<typeof dailyLogs> = { ...fields, userId, logDate: date };
+  const update: PgUpdateSetSource<typeof dailyLogs> = { ...fields, updatedAt: sql`now()` };
+  if (patch.bodySignals !== undefined) {
+    const { set, remove } = splitBodySignalsPatch(patch.bodySignals);
+    insert.bodySignals = set;
+    let merged = sql`(${dailyLogs.bodySignals} || ${JSON.stringify(set)}::jsonb)`;
+    for (const key of remove) merged = sql`(${merged} - ${key}::text)`;
+    update.bodySignals = merged;
+  }
+
+  const rows = await getDb()
+    .insert(dailyLogs)
+    .values(insert)
+    .onConflictDoUpdate({ target: [dailyLogs.userId, dailyLogs.logDate], set: update })
+    .returning();
+  return toDailyLogDto(rows[0]);
+}
+
+export interface IncrementHanYakResult {
+  log: DailyLog;
+  /** true when the stored value was already HAN_YAK_MAX_DOSES (nothing changed). */
+  capped: boolean;
+}
+
+/**
+ * Atomic, race-free 한약 increment (POST /api/logs/quick):
+ *   INSERT (han_yak_doses = 1) ON CONFLICT (user_id, log_date) DO UPDATE
+ *   SET han_yak_doses = LEAST(3, COALESCE(han_yak_doses, 0) + 1), updated_at = now()
+ *   WHERE COALESCE(han_yak_doses, 0) < 3
+ * The upsert's row lock serializes concurrent calls. When the stored value is
+ * already 3 the WHERE skips the update (no RETURNING row) but Postgres still
+ * locks the row, so the follow-up SELECT in the same transaction reads exactly
+ * that capped row: capped = true, and updated_at is left alone (nothing changed).
+ */
+export async function incrementHanYak(userId: string, date: IsoDate): Promise<IncrementHanYakResult> {
+  return withTransaction(async (tx) => {
+    const updated = await tx
+      .insert(dailyLogs)
+      .values({ userId, logDate: date, hanYakDoses: 1 })
+      .onConflictDoUpdate({
+        target: [dailyLogs.userId, dailyLogs.logDate],
+        set: {
+          hanYakDoses: sql`LEAST(${HAN_YAK_MAX_DOSES}, COALESCE(${dailyLogs.hanYakDoses}, 0) + 1)`,
+          updatedAt: sql`now()`,
+        },
+        setWhere: sql`COALESCE(${dailyLogs.hanYakDoses}, 0) < ${HAN_YAK_MAX_DOSES}`,
+      })
+      .returning();
+    if (updated[0]) return { log: toDailyLogDto(updated[0]), capped: false };
+
+    const current = await tx.select().from(dailyLogs).where(logKey(userId, date)).limit(1);
+    if (!current[0]) throw new Error("incrementHanYak: capped row vanished inside its own transaction");
+    return { log: toDailyLogDto(current[0]), capped: true };
+  });
+}

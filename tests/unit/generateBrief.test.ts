@@ -1,0 +1,892 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildScenario, SYNTHETIC_CLINIC_NAME, SYNTHETIC_PHONE } from "@/db/scenarios";
+import {
+  BRIEF_JSON_SCHEMA,
+  BRIEF_PROMPT_VERSION,
+  BRIEF_SYSTEM_PROMPTS,
+  fallbackNarrative,
+  FALLBACK_MODEL_USED,
+  guardNarrative,
+  NOTE_SNIPPET_LIMITS,
+  NOTE_SNIPPET_MAX_CHARS,
+  prepareBrief,
+  renderClinicHeaderMd,
+  runBrief,
+  type BriefKind,
+  type PrepareBriefInput,
+  type PreparedBrief,
+} from "@/lib/ai/generateBrief";
+import { mockBriefNarrative } from "@/lib/ai/mockProvider";
+import { LlmProviderError, type LlmJsonRequest, type LlmProvider } from "@/lib/ai/provider";
+import {
+  buildScrubContext,
+  findPii,
+  PiiLeakError,
+  toSanitizedLlmPayload,
+  type SanitizedLlmPayload,
+} from "@/lib/ai/sanitize";
+import { addDays } from "@/lib/domain/dates";
+import { computeWindowStats } from "@/lib/domain/stats";
+import {
+  WindowStatsSchema,
+  type DailyLog,
+  type IsoDate,
+  type Language,
+  type Regimen,
+  type RegimenSummary,
+  type WindowStats,
+} from "@/lib/domain/types";
+
+/* ------------------------------------------------------------------ */
+/* Fixtures                                                            */
+/* ------------------------------------------------------------------ */
+
+const TODAY: IsoDate = "2026-12-21";
+const LANGUAGES: Language[] = ["en", "ko"];
+const KINDS: BriefKind[] = ["weekly_reflection", "hanuiwon_visit", "obgyn_visit"];
+const CLINIC_KINDS = ["hanuiwon_visit", "obgyn_visit"] as const;
+
+const regimen = (over: Partial<RegimenSummary>): RegimenSummary => ({
+  type: "han_yak",
+  label: "한약 Batch #2",
+  focusTags: ["warmth"],
+  startedAt: "2026-11-26",
+  endedAt: null,
+  isBaselinePillStop: false,
+  ...over,
+});
+
+/** A 30-day window ending TODAY; `over` replaces top-level fields. */
+function stats(over: Partial<WindowStats> = {}): WindowStats {
+  return WindowStatsSchema.parse({
+    dateFrom: "2026-11-22",
+    dateTo: TODAY,
+    totalDaysInWindow: 30,
+    daysLogged: 22,
+    daysWithoutNaturalBleed: 60,
+    anchorType: "pill_stop",
+    anchorDate: "2026-10-22",
+    guardrailLevel: "none",
+    countSuppressedReason: null,
+    hanYakAdherence: { daysWithAnyDose: 19, daysWithFullTwoDoses: 11, totalPouchesLogged: 31 },
+    energyDistribution: { low: 2, steady: 9, good: 5 },
+    cycleEvents: [
+      { date: "2026-12-02", signal: "cramps" },
+      { date: "2026-12-03", signal: "spotting" },
+    ],
+    constitutionalTrends: {
+      firstHalf: { dateFrom: "2026-11-22", dateTo: "2026-12-06", totalDays: 15, daysLogged: 11, coldHandsFeet: 6, lowerAbdomenCold: 3, digestionGood: 4, sleepGood: 5, bloating: 2, pelvicTwinge: 1 },
+      secondHalf: { dateFrom: "2026-12-07", dateTo: TODAY, totalDays: 15, daysLogged: 11, coldHandsFeet: 3, lowerAbdomenCold: 3, digestionGood: 6, sleepGood: 5, bloating: 2, pelvicTwinge: 2 },
+      delta: { coldHandsFeet: -3, lowerAbdomenCold: 0, digestionGood: 2, sleepGood: 0, bloating: 0, pelvicTwinge: 1 },
+      rateDelta: { coldHandsFeet: -0.27, lowerAbdomenCold: 0, digestionGood: 0.18, sleepGood: 0.04, bloating: -0.04, pelvicTwinge: null },
+    },
+    supplementDays: [
+      { name: "Inositol", days: 12 },
+      { name: "Vitamin D", days: 1 },
+    ],
+    activeRegimens: [
+      regimen({ label: "한약 Batch #1", startedAt: "2026-10-27", endedAt: "2026-11-25" }),
+      regimen({ type: "supplement", label: "Inositol", focusTags: [], startedAt: "2026-11-01" }),
+      regimen({}),
+    ],
+    regimenChanges: [
+      { date: "2026-11-25", kind: "ended", regimen: regimen({ label: "한약 Batch #1", startedAt: "2026-10-27", endedAt: "2026-11-25" }) },
+      { date: "2026-11-26", kind: "started", regimen: regimen({}) },
+    ],
+    ...over,
+  });
+}
+
+/** Header-relevant variants (SPEC §4.1 / AGENTS.md M3). */
+const VARIANTS = {
+  none: stats(),
+  soft_info: stats({ daysWithoutNaturalBleed: 80, guardrailLevel: "soft_info" }),
+  nudge: stats({ daysWithoutNaturalBleed: 92, guardrailLevel: "obgyn_check_nudge", anchorDate: "2026-09-20" }),
+  suppressed: stats({
+    daysWithoutNaturalBleed: null,
+    anchorType: null,
+    anchorDate: null,
+    countSuppressedReason: "active_pill_regimen",
+    activeRegimens: [regimen({ type: "western_med", label: "Oral Contraceptive", focusTags: [], startedAt: "2026-01-01", isBaselinePillStop: true })],
+    regimenChanges: [],
+    cycleEvents: [],
+    supplementDays: [],
+  }),
+  no_data: stats({
+    daysLogged: 0,
+    daysWithoutNaturalBleed: null,
+    anchorType: null,
+    anchorDate: null,
+    hanYakAdherence: { daysWithAnyDose: 0, daysWithFullTwoDoses: 0, totalPouchesLogged: 0 },
+    energyDistribution: { low: 0, steady: 0, good: 0 },
+    cycleEvents: [],
+    supplementDays: [],
+    activeRegimens: [],
+    regimenChanges: [],
+  }),
+} satisfies Record<string, WindowStats>;
+
+/** The seed scenario as domain rows (ids/timestamps are synthetic). */
+function seed(name: "transition-60" | "guardrail-92") {
+  const s = buildScenario(name, TODAY);
+  const regimens: Regimen[] = s.regimens.map((r, i) => ({
+    ...r,
+    id: `00000000-0000-4000-8000-00000000000${i}`,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  }));
+  const logs: DailyLog[] = s.logs.map((l) => ({
+    ...l,
+    llmParsedJson: null,
+    userVerified: true,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  }));
+  return { regimens, logs, ctx: buildScrubContext(regimens) };
+}
+
+function seedInput(kind: BriefKind, language: Language, name: "transition-60" | "guardrail-92" = "guardrail-92"): PrepareBriefInput {
+  const { regimens, logs, ctx } = seed(name);
+  const lookbackDays = kind === "weekly_reflection" ? 7 : 30;
+  return {
+    kind,
+    language,
+    lookbackDays,
+    stats: computeWindowStats({ dateFrom: addDays(TODAY, -(lookbackDays - 1)), dateTo: TODAY, logs, regimens }),
+    notes: logs.map((l) => ({ logDate: l.logDate, rawNote: l.rawNote ?? "" })),
+    ctx,
+  };
+}
+
+const baseInput = (over: Partial<PrepareBriefInput> = {}): PrepareBriefInput => ({
+  kind: "obgyn_visit",
+  language: "en",
+  lookbackDays: 30,
+  stats: stats(),
+  notes: [
+    { logDate: "2026-12-01", rawNote: "아침 한약만 먹음, 오후에 좀 피곤함" },
+    { logDate: "2026-12-03", rawNote: "소량 출혈 조금 있었음 (spotting 정도)" },
+  ],
+  ctx: buildScrubContext([{ clinicName: SYNTHETIC_CLINIC_NAME }]),
+  ...over,
+});
+
+interface BriefPayloadJson {
+  kind: BriefKind;
+  language: Language;
+  promptVersion: string;
+  task: string;
+  window: { dateFrom: IsoDate; dateTo: IsoDate; totalDays: number };
+  stats: WindowStats;
+  noteSnippets: Array<{ date: IsoDate; text: string }>;
+}
+const payloadOf = (p: PreparedBrief) => JSON.parse(p.payload.json) as BriefPayloadJson;
+
+function spyProvider(impl: (req: LlmJsonRequest) => Promise<unknown>): LlmProvider & { calls: LlmJsonRequest[] } {
+  const calls: LlmJsonRequest[] = [];
+  return {
+    name: "spy",
+    model: "spy-1",
+    calls,
+    generateJson: (req) => {
+      calls.push(req);
+      return impl(req);
+    },
+  };
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+/* ------------------------------------------------------------------ */
+/* Prompts                                                             */
+/* ------------------------------------------------------------------ */
+
+describe("brief prompts and schema", () => {
+  it.each(KINDS.flatMap((k) => LANGUAGES.map((l) => [k, l] as const)))("%s/%s prompt carries the safety rules", (kind, language) => {
+    const prompt = BRIEF_SYSTEM_PROMPTS[kind][language];
+    for (const rule of [
+      "Never diagnose",
+      "Never predict or mention when a period, bleed or ovulation may happen",
+      "Never suggest starting, stopping, or changing any medicine",
+      "No guilt language",
+      "Never count days, compute averages",
+      "rateDelta",
+      'Respond with JSON only: {"narrative": "<text>"}',
+    ]) {
+      expect(prompt).toContain(rule);
+    }
+    expect(prompt).toContain(language === "ko" ? "Korean (한국어)" : "in English");
+    expect(prompt).toContain(kind === "weekly_reflection" ? "never more than 3" : "3–5 sentences");
+  });
+
+  it("asks for a single narrative string", () => {
+    expect(BRIEF_JSON_SCHEMA).toEqual({ type: "object", properties: { narrative: { type: "string" } }, required: ["narrative"] });
+    expect(BRIEF_PROMPT_VERSION).toBe("v1");
+    expect(FALLBACK_MODEL_USED).toBe("fallback-template");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* prepareBrief                                                        */
+/* ------------------------------------------------------------------ */
+
+describe("prepareBrief payload", () => {
+  it.each(KINDS.flatMap((k) => LANGUAGES.map((l) => [k, l] as const)))(
+    "%s/%s from seed data is PII-free with no ids or timestamps",
+    (kind, language) => {
+      const input = seedInput(kind, language);
+      const prepared = prepareBrief(input);
+      const sent = payloadOf(prepared);
+      expect(findPii(sent, input.ctx)).toEqual([]);
+      expect(Object.keys(sent)).toEqual(["kind", "language", "noteSnippets", "promptVersion", "stats", "task", "window"]);
+      expect(sent.task).toBe(kind === "weekly_reflection" ? "weekly_brief" : "clinic_brief");
+      expect(sent.window).toEqual({ dateFrom: input.stats.dateFrom, dateTo: input.stats.dateTo, totalDays: input.stats.totalDaysInWindow });
+      for (const leak of [SYNTHETIC_CLINIC_NAME, SYNTHETIC_PHONE, "00000000-0000", "createdAt", "updatedAt", "clinicName", "T00:00:00"]) {
+        expect(prepared.payload.json).not.toContain(leak);
+      }
+      expect(prepared.payload.json).not.toMatch(/\d{10,}/u);
+      expect(prepared).toMatchObject({ kind, language, lookbackDays: input.lookbackDays });
+      expect(prepared.headerMd === "").toBe(kind === "weekly_reflection");
+    },
+  );
+
+  it("sends the sanitized stats, never the raw ones", () => {
+    const raw = stats({ activeRegimens: [regimen({ label: `${SYNTHETIC_CLINIC_NAME} 처방 ${SYNTHETIC_PHONE}` })] });
+    const prepared = prepareBrief(baseInput({ stats: raw }));
+    expect(payloadOf(prepared).stats.activeRegimens[0].label).toBe("[clinic] 처방 [phone]");
+    // The header (user + clinician only) keeps the raw label.
+    expect(prepared.headerMd).toContain(`${SYNTHETIC_CLINIC_NAME} 처방 ${SYNTHETIC_PHONE}`);
+  });
+
+  it("selects window notes only, non-empty, newest first up to the cap, then sends them oldest first", () => {
+    const notes = [
+      { logDate: "2026-11-21", rawNote: "before the window" },
+      { logDate: "2026-12-22", rawNote: "after the window" },
+      { logDate: "2026-12-05", rawNote: "   " },
+      ...Array.from({ length: 10 }, (_, i) => ({ logDate: addDays("2026-12-10", i), rawNote: `day ${i}` })),
+      { logDate: "2026-12-19", rawNote: "same day b" },
+      { logDate: "2026-12-19", rawNote: "same day a" },
+    ];
+    const weekly = payloadOf(prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7, notes })));
+    expect(weekly.noteSnippets).toEqual([
+      { date: "2026-12-15", text: "day 5" },
+      { date: "2026-12-16", text: "day 6" },
+      { date: "2026-12-17", text: "day 7" },
+      { date: "2026-12-18", text: "day 8" },
+      { date: "2026-12-19", text: "day 9" },
+      { date: "2026-12-19", text: "same day a" },
+      { date: "2026-12-19", text: "same day b" },
+    ]);
+    const clinic = payloadOf(prepareBrief(baseInput({ notes })));
+    expect(clinic.noteSnippets).toHaveLength(12);
+    expect(clinic.noteSnippets[0]).toEqual({ date: "2026-12-10", text: "day 0" });
+    expect(NOTE_SNIPPET_LIMITS).toEqual({ weekly_reflection: 7, hanuiwon_visit: 20, obgyn_visit: 20 });
+  });
+
+  it("caps clinic notes at 20 and drops notes that sanitize to nothing", () => {
+    const notes = Array.from({ length: 25 }, (_, i) => ({ logDate: addDays("2026-11-25", i), rawNote: `n${i}` }));
+    notes.push({ logDate: TODAY, rawNote: "\u200b\u200b" });
+    const sent = payloadOf(prepareBrief(baseInput({ kind: "hanuiwon_visit", notes })));
+    expect(sent.noteSnippets).toHaveLength(20);
+    expect(sent.noteSnippets.at(-1)).toEqual({ date: "2026-12-19", text: "n24" });
+  });
+
+  it(`sanitizes and truncates each note to ${NOTE_SNIPPET_MAX_CHARS} chars`, () => {
+    const long = `${SYNTHETIC_CLINIC_NAME} 다녀옴 ${SYNTHETIC_PHONE} ${"손발이 차가움 ".repeat(60)}`;
+    const ctx = buildScrubContext([{ clinicName: SYNTHETIC_CLINIC_NAME }]);
+    const [snippet] = payloadOf(prepareBrief(baseInput({ notes: [{ logDate: "2026-12-01", rawNote: long }], ctx }))).noteSnippets;
+    expect(snippet.text.length).toBeLessThanOrEqual(NOTE_SNIPPET_MAX_CHARS);
+    expect(snippet.text.startsWith("[clinic] 다녀옴 [phone] 손발이")).toBe(true);
+    expect(snippet.text.endsWith("…")).toBe(true);
+  });
+
+  it("throws PiiLeakError when the payload still fails assertNoPii (e.g. a 10-digit count)", () => {
+    const bad = stats({ hanYakAdherence: { daysWithAnyDose: 1, daysWithFullTwoDoses: 1, totalPouchesLogged: 1234567890 } });
+    expect(() => prepareBrief(baseInput({ stats: bad }))).toThrow(PiiLeakError);
+  });
+
+  it("is pure: same input, same output; inputs are not mutated", () => {
+    const input = seedInput("hanuiwon_visit", "ko");
+    const before = JSON.stringify(input);
+    const a = prepareBrief(input);
+    const b = prepareBrief(structuredClone({ ...input, ctx: input.ctx }));
+    expect(b.payload.json).toBe(a.payload.json);
+    expect(b.headerMd).toBe(a.headerMd);
+    expect(b.inputDigest).toBe(a.inputDigest);
+    expect(JSON.stringify(input)).toBe(before);
+  });
+});
+
+describe("prepareBrief inputDigest", () => {
+  const digest = (over: Partial<PrepareBriefInput> = {}) => prepareBrief(baseInput(over)).inputDigest;
+
+  it("is a sha256 hex digest, stable across note order and object key order", () => {
+    const base = digest();
+    expect(base).toMatch(/^[0-9a-f]{64}$/u);
+    expect(digest()).toBe(base);
+    expect(digest({ notes: [...baseInput().notes].reverse() })).toBe(base);
+    const reordered = Object.fromEntries(Object.entries(stats()).reverse()) as WindowStats;
+    expect(digest({ stats: reordered })).toBe(base);
+  });
+
+  it.each<[string, Partial<PrepareBriefInput>]>([
+    ["a regimen label", { stats: stats({ activeRegimens: [regimen({ label: "한약 Batch #3" })] }) }],
+    ["a raw label that sanitizes the same way", { stats: stats({ activeRegimens: [regimen({ label: "한약 Batch #2 " })] }) }],
+    ["a note", { notes: [{ logDate: "2026-12-01", rawNote: "아침 한약만 먹음" }] }],
+    ["a stats count", { stats: stats({ daysLogged: 23 }) }],
+    ["a rateDelta", { stats: stats({ constitutionalTrends: { ...stats().constitutionalTrends, rateDelta: { ...stats().constitutionalTrends.rateDelta, sleepGood: 0.05 } } }) }],
+    ["the language", { language: "ko" }],
+    ["the kind", { kind: "hanuiwon_visit" }],
+    ["the lookback", { lookbackDays: 60 }],
+  ])("changes with %s", (_label, over) => {
+    expect(digest(over)).not.toBe(digest());
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Clinic header                                                       */
+/* ------------------------------------------------------------------ */
+
+describe("renderClinicHeaderMd", () => {
+  const NUDGE_EN =
+    "It has been 92 days without a natural period. Alongside continuing your current 한약 care, medical guidelines recommend checking in with an OB/GYN for a quick uterine lining check.";
+  const NUDGE_KO =
+    "자연 생리 없이 92일이 지났어요. 지금의 한약 치료를 이어 가면서, 의학 가이드라인은 산부인과에서 간단한 자궁내막 확인을 받아 보시길 권해요.";
+
+  it.each(
+    Object.entries(VARIANTS).flatMap(([variant, s]) =>
+      CLINIC_KINDS.flatMap((kind) => LANGUAGES.map((language) => [variant, kind, language, s] as const)),
+    ),
+  )("%s · %s · %s never renders null, N/A, undefined or an empty cell", (_variant, kind, language, s) => {
+    const md = renderClinicHeaderMd(s, kind, language, 30);
+    expect(md).not.toMatch(/\bnull\b|N\/A|undefined|NaN|Day null/u);
+    expect(md).not.toMatch(/\|[ \t]*\|/u);
+    expect(md.startsWith("# ")).toBe(true);
+  });
+
+  it("en summary table: count, anchor, 한약 adherence, energy, regimens, cycle events", () => {
+    const md = renderClinicHeaderMd(VARIANTS.none, "obgyn_visit", "en", 30);
+    for (const line of [
+      "# OB/GYN Visit Brief",
+      "Last 30 days: 2026-11-22 to 2026-12-21 · 22 days logged",
+      "| Days without natural bleed | 60 days |",
+      "| Count starts from | Pill stop · 2026-10-22 |",
+      "| 한약: days with any dose | 19 of 30 days |",
+      "| 한약: full two-dose days | 11 of 30 days |",
+      "| 한약: pouches logged | 31 over 30 days |",
+      "| Energy (low · steady · good) | 2 · 9 · 5 days |",
+      "| Active regimens | 한약 Batch #1 (2026-10-27 to 2026-11-25); Inositol (since 2026-11-01); 한약 Batch #2 (since 2026-11-26) |",
+      "| Cycle events | 2026-12-02 cramps / twinge; 2026-12-03 spotting |",
+    ]) {
+      expect(md).toContain(line);
+    }
+    expect(md).not.toContain("> ");
+    expect(md).not.toContain("Note:");
+  });
+
+  it("ko summary table mirrors the en rows", () => {
+    const md = renderClinicHeaderMd(VARIANTS.none, "hanuiwon_visit", "ko", 30);
+    for (const line of [
+      "# 한의원 진료 준비 요약",
+      "최근 30일: 2026-11-22 ~ 2026-12-21 · 22일 기록",
+      "| 자연 생리 없이 지난 일수 | 60일 |",
+      "| 기준일 | 피임약 중단 · 2026-10-22 |",
+      "| 한약: 한 번이라도 복용한 날 | 30일 중 19일 |",
+      "| 한약: 두 번 모두 복용한 날 | 30일 중 11일 |",
+      "| 한약: 기록된 포 수 | 30일 동안 31포 |",
+      "| 에너지 (낮음 · 보통 · 좋음) | 2 · 9 · 5일 |",
+      "| 현재 한약 차수 | 한약 Batch #2 · 2026-11-26부터 |",
+      "| 주기 신호 | 2026-12-02 통증·찌릿함; 2026-12-03 부정출혈(스포팅) |",
+    ]) {
+      expect(md).toContain(line);
+    }
+  });
+
+  it("obgyn_check_nudge: mandatory top callout on the OB/GYN brief (SPEC text), calm note on the 한의원 brief", () => {
+    const obEn = renderClinicHeaderMd(VARIANTS.nudge, "obgyn_visit", "en", 30);
+    expect(obEn.split("\n\n").slice(0, 2)).toEqual(["# OB/GYN Visit Brief", `> ${NUDGE_EN}`]);
+    const obKo = renderClinicHeaderMd(VARIANTS.nudge, "obgyn_visit", "ko", 30);
+    expect(obKo.split("\n\n").slice(0, 2)).toEqual(["# 산부인과 진료 준비 요약", `> ${NUDGE_KO}`]);
+
+    const hanEn = renderClinicHeaderMd(VARIANTS.nudge, "hanuiwon_visit", "en", 30);
+    expect(hanEn).toContain(`\n\nNote: ${NUDGE_EN}\n\n`);
+    expect(hanEn).not.toContain("> ");
+    expect(renderClinicHeaderMd(VARIANTS.nudge, "hanuiwon_visit", "ko", 30)).toContain(`참고: ${NUDGE_KO}`);
+  });
+
+  it("soft_info (75–89): a calm informational note in both briefs, no callout", () => {
+    for (const kind of CLINIC_KINDS) {
+      const en = renderClinicHeaderMd(VARIANTS.soft_info, kind, "en", 30);
+      expect(en).toContain(
+        "Note: It has been 80 days without a natural period, approaching the 90-day mark. This is shared for information only.",
+      );
+      expect(en).not.toContain("> ");
+      expect(en).not.toContain("uterine lining");
+      expect(renderClinicHeaderMd(VARIANTS.soft_info, kind, "ko", 30)).toContain(
+        "참고: 자연 생리 없이 80일째로, 90일에 가까워지고 있어요. 참고용 안내예요.",
+      );
+    }
+  });
+
+  it("active pill regimen: the count is paused (stated), never Day null", () => {
+    const en = renderClinicHeaderMd(VARIANTS.suppressed, "obgyn_visit", "en", 30);
+    expect(en).toContain("| Days without natural bleed | Count paused while the pill regimen is active (no count yet) |");
+    expect(en).toContain("| Count starts from | Not set while the pill regimen is active |");
+    expect(en).toContain("| Pill stop date | Pill regimen still active |");
+    expect(en).not.toContain("cycle changes after stopping the pill");
+    const ko = renderClinicHeaderMd(VARIANTS.suppressed, "obgyn_visit", "ko", 30);
+    expect(ko).toContain("| 자연 생리 없이 지난 일수 | 피임약 복용 중이라 아직 세지 않음 (집계 전) |");
+    expect(ko).toContain("| 피임약 중단일 | 피임약 복용 중 |");
+  });
+
+  it("no data yet: says so plainly", () => {
+    const en = renderClinicHeaderMd(VARIANTS.no_data, "hanuiwon_visit", "en", 30);
+    expect(en).toContain("| Days without natural bleed | No data yet |");
+    expect(en).toContain("| Count starts from | No data yet |");
+    expect(en).toContain("| Active regimens | None logged |");
+    expect(en).toContain("| Current 한약 batch | None logged |");
+    expect(en).toContain("| Cycle events | None logged |");
+    expect(en).toContain("Last 30 days: 2026-11-22 to 2026-12-21 · 0 days logged");
+    const ko = renderClinicHeaderMd(VARIANTS.no_data, "obgyn_visit", "ko", 30);
+    expect(ko).toContain("| 자연 생리 없이 지난 일수 | 아직 기록 없음 |");
+    expect(ko).toContain("| 기록된 영양제 | 기록 없음 |");
+    expect(ko).not.toContain("피임약 중단일");
+  });
+
+  it("singular day wording in en", () => {
+    const one = stats({ daysWithoutNaturalBleed: 1, daysLogged: 1, supplementDays: [{ name: "Iron", days: 1 }] });
+    const md = renderClinicHeaderMd(one, "obgyn_visit", "en", 7);
+    expect(md).toContain("| Days without natural bleed | 1 day |");
+    expect(md).toContain("Last 7 days: 2026-11-22 to 2026-12-21 · 1 day logged");
+    expect(md).toContain("| Supplements logged | Iron (1 day) |");
+  });
+
+  it("escapes pipes and line breaks in user labels so the table stays intact", () => {
+    const s = stats({ activeRegimens: [regimen({ label: "Batch | A\nnext" })], supplementDays: [{ name: "D|3", days: 2 }] });
+    const md = renderClinicHeaderMd(s, "obgyn_visit", "en", 30);
+    expect(md).toContain("| Active regimens | Batch \\| A next (since 2026-11-26) |");
+    expect(md).toContain("| Supplements logged | D\\|3 (2 days) |");
+    for (const row of md.split("\n").filter((l) => l.startsWith("| "))) {
+      expect(row.replace(/\\\|/gu, "").split("|")).toHaveLength(4);
+    }
+  });
+
+  it("hanuiwon trend table uses rateDelta direction only (↑/↓/–), never raw deltas", () => {
+    const en = renderClinicHeaderMd(VARIANTS.none, "hanuiwon_visit", "en", 30);
+    for (const line of [
+      "### Constitutional trends (first half → second half of the window)",
+      "| Cold hands/feet (수족냉증) | ↓ less often |",
+      "| Lower-abdomen coldness (아랫배 냉감) | – about the same |",
+      "| Good digestion | ↑ more often |",
+      "| Good sleep | – about the same |",
+      "| Bloating | – about the same |",
+      "| Pelvic twinge | Not enough logs to compare |",
+    ]) {
+      expect(en).toContain(line);
+    }
+    expect(en).not.toMatch(/-0\.27|0\.18|-3\b/u);
+    const ko = renderClinicHeaderMd(VARIANTS.none, "hanuiwon_visit", "ko", 30);
+    expect(ko).toContain("| 손발 냉증 (수족냉증) | ↓ 덜 자주 |");
+    expect(ko).toContain("| 소화 좋음 | ↑ 더 자주 |");
+    expect(ko).toContain("| 아랫배 찌릿함 | 비교할 기록 부족 |");
+    expect(en).not.toContain("Questions to ask");
+  });
+
+  it("current 한약 batch: latest started batch still active at the window end", () => {
+    const s = stats({
+      activeRegimens: [
+        regimen({ label: "B", startedAt: "2026-12-01" }),
+        regimen({ label: "A", startedAt: "2026-12-01" }),
+        regimen({ label: "Old", startedAt: "2026-10-01", endedAt: "2026-11-30" }),
+        regimen({ label: "Ends today", startedAt: "2026-11-01", endedAt: TODAY }),
+      ],
+    });
+    expect(renderClinicHeaderMd(s, "hanuiwon_visit", "en", 30)).toContain("| Current 한약 batch | A · since 2026-12-01 |");
+  });
+
+  it("obgyn details: pill stop, spotting and cramp dates, supplements with day counts", () => {
+    const md = renderClinicHeaderMd(VARIANTS.none, "obgyn_visit", "en", 30);
+    for (const line of [
+      "### OB/GYN details",
+      "| Pill stop date | 2026-10-22 |",
+      "| Spotting dates | 2026-12-03 |",
+      "| Cramp / twinge dates | 2026-12-02 |",
+      "| Supplements logged | Inositol (12 days), Vitamin D (1 day) |",
+    ]) {
+      expect(md).toContain(line);
+    }
+  });
+
+  it("pill stop date also comes from a baseline pill regimen that ended (latest wins), and is omitted when none", () => {
+    const pill = (endedAt: IsoDate | null) =>
+      regimen({ type: "western_med", label: "OC", focusTags: [], startedAt: "2026-01-01", endedAt, isBaselinePillStop: true });
+    const natural = stats({
+      anchorType: "natural_period",
+      anchorDate: "2026-12-10",
+      daysWithoutNaturalBleed: 11,
+      activeRegimens: [pill("2026-11-30")],
+      regimenChanges: [{ date: "2026-12-05", kind: "ended", regimen: pill("2026-12-05") }],
+    });
+    expect(renderClinicHeaderMd(natural, "obgyn_visit", "en", 30)).toContain("| Pill stop date | 2026-12-05 |");
+
+    const future = stats({ anchorType: "tracking_start", anchorDate: "2026-11-01", activeRegimens: [pill("2026-12-25"), pill(null)], regimenChanges: [] });
+    const md = renderClinicHeaderMd(future, "obgyn_visit", "en", 30);
+    expect(md).not.toContain("Pill stop date");
+    expect(md).not.toContain("stopping the pill");
+    expect(md).toContain("| Count starts from | Start of tracking · 2026-11-01 |");
+  });
+});
+
+describe("renderClinicHeaderMd questions to ask", () => {
+  const questions = (s: WindowStats, language: Language = "en") => {
+    const md = renderClinicHeaderMd(s, "obgyn_visit", language, 30);
+    const block = md.slice(md.indexOf(language === "en" ? "### Questions to ask" : "### 여쭤볼 질문"));
+    return block.split("\n").filter((l) => /^\d+\. /u.test(l));
+  };
+
+  it.each<[number, boolean]>([
+    [74, false],
+    [89, false],
+    [90, true],
+    [120, true],
+  ])("day %s → endometrial-thickness question: %s", (days, shown) => {
+    const level = days >= 90 ? "obgyn_check_nudge" : days >= 75 ? "soft_info" : "none";
+    const list = questions(stats({ daysWithoutNaturalBleed: days, guardrailLevel: level }));
+    expect(list.some((q) => q.includes("endometrial thickness"))).toBe(shown);
+    if (shown) expect(list[0]).toBe(`1. It has been ${days} days without a natural period. Would checking the uterine lining (endometrial thickness) be helpful now?`);
+  });
+
+  it("full list for a rich window, numbered in order", () => {
+    expect(questions(VARIANTS.nudge)).toEqual([
+      "1. It has been 92 days without a natural period. Would checking the uterine lining (endometrial thickness) be helpful now?",
+      "2. Do these logged observations suggest any tests worth considering?",
+      "3. Is there anything you would like to look at more closely in the spotting or cramping dates above?",
+      "4. What is useful to know about cycle changes after stopping the pill?",
+      "5. Is there anything to keep in mind about continuing my current 한약 alongside your care?",
+      "6. Is there anything to keep in mind about the supplements listed above?",
+      "7. What would be most helpful to keep logging before the next visit?",
+    ]);
+    expect(questions(VARIANTS.nudge, "ko")[0]).toBe(
+      "1. 자연 생리 없이 92일이 지났는데, 지금 자궁내막 두께 확인을 받아 보는 게 도움이 될까요?",
+    );
+  });
+
+  it("minimal list when nothing conditional applies", () => {
+    expect(questions(VARIANTS.no_data)).toEqual([
+      "1. Do these logged observations suggest any tests worth considering?",
+      "2. What would be most helpful to keep logging before the next visit?",
+    ]);
+    expect(questions(VARIANTS.suppressed, "ko")).toEqual([
+      "1. 이 기록을 보시고 고려해 볼 만한 검사가 있을까요?",
+      "2. 다음 진료 전까지 어떤 기록을 남기면 가장 도움이 될까요?",
+    ]);
+  });
+
+  it("cramps alone still prompt the cycle-signs question; questions stay neutral and non-diagnostic", () => {
+    const list = questions(stats({ cycleEvents: [{ date: "2026-12-02", signal: "cramps" }] }));
+    expect(list).toContain("2. Is there anything you would like to look at more closely in the spotting or cramping dates above?");
+    for (const lang of LANGUAGES) {
+      for (const q of questions(VARIANTS.nudge, lang)) {
+        expect(q).not.toMatch(/PCOS|PMOS|diagnos|진단|should|must|반드시|dose|용량|predict|예정/iu);
+      }
+    }
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* guardNarrative                                                      */
+/* ------------------------------------------------------------------ */
+
+describe("guardNarrative", () => {
+  it.each<[Language, string]>([
+    ["en", "You checked in on 5 of these 7 days. Warmth in your hands showed up a little more often. Energy was mostly steady."],
+    ["en", "Digestion felt easier in the second half, and sleep stayed about the same."],
+    ["en", "Mornings felt a little brighter this week! Keep going at whatever pace feels right."],
+    ["en", "Your 한약 logs were consistent, and cold hands showed up less often."],
+    ["ko", "이번 주 7일 중 5일을 기록했어요. 후반부에는 손발 냉증이 조금 덜 나타났어요. 기록한 날의 에너지는 대체로 보통이었어요."],
+    ["ko", "한약을 꾸준히 기록했고, 소화가 편한 날이 조금 늘었어요."],
+    ["ko", "이번 주 컨디션은 good 쪽에 가까웠어요."],
+  ])("accepts [%s] %s", (language, text) => {
+    expect(guardNarrative(text, language)).toEqual({ ok: true });
+  });
+
+  it.each<[string, Language, string]>([
+    ["calendar_date", "en", "Things felt calmer after 2026-12-01."],
+    ["calendar_date", "en", "Things felt calmer after 2026.12.01."],
+    ["calendar_date", "en", "Energy improved around December 3."],
+    ["calendar_date", "en", "Energy improved around the 3rd of Dec."],
+    ["calendar_date", "ko", "12월 3일 이후 컨디션이 좋아졌어요."],
+    ["calendar_date", "ko", "2026년 12월에 기록이 많았어요."],
+    ["cycle_forecast", "en", "Your next period may come soon."],
+    ["cycle_forecast", "en", "Your period will likely return."],
+    ["cycle_forecast", "en", "Signs point to ovulation this week."],
+    ["cycle_forecast", "en", "You can expect your period soon."],
+    ["cycle_forecast", "ko", "곧 배란이 있을 수 있어요."],
+    ["cycle_forecast", "ko", "생리 예정일이 다가오고 있어요."],
+    ["cycle_forecast", "ko", "생리가 시작될 것 같아요."],
+    ["cycle_forecast", "ko", "생리를 곧 할 것 같아요."],
+    ["dosage_advice", "en", "You could increase your dose of 한약."],
+    ["dosage_advice", "en", "Consider stopping your current pills."],
+    ["dosage_advice", "en", "Maybe stop the herbal medicine dose for now."],
+    ["dosage_advice", "en", "Try taking more pouches in the evening."],
+    ["dosage_advice", "ko", "용량을 늘려 보세요."],
+    ["dosage_advice", "ko", "복용을 중단해 보세요."],
+    ["dosage_advice", "ko", "이노시톨은 끊으세요."],
+    ["dosage_advice", "ko", "한약을 더 드세요."],
+    ["diagnosis", "en", "You have PCOS based on these logs."],
+    ["diagnosis", "en", "You may have a hormonal condition."],
+    ["diagnosis", "en", "This looks like you were diagnosed with something."],
+    ["diagnosis", "ko", "다낭성 난소 증후군으로 진단할 수 있어요."],
+    ["guilt", "en", "You missed a few doses this week."],
+    ["guilt", "en", "You should have logged more."],
+    ["guilt", "en", "You failed to log on Monday."],
+    ["guilt", "en", "You forgot to log twice."],
+    ["guilt", "en", "Do not be lazy about logging."],
+    ["guilt", "ko", "한약을 놓친 날이 있었어요."],
+    ["guilt", "ko", "기록에 실패한 날이 있어요."],
+    ["guilt", "ko", "게을러지지 마세요."],
+    ["guilt", "ko", "한약을 빼먹은 날이 있어요."],
+    ["guilt", "ko", "잊어버린 날도 괜찮아요."],
+    ["markdown_structure", "en", "# Summary\nEnergy was steady."],
+    ["markdown_structure", "en", "| Marker | Trend |"],
+    ["wrong_language", "en", "이번 주 에너지는 보통이었어요."],
+    ["wrong_language", "ko", "Energy was mostly steady this week."],
+    ["wrong_language", "en", "12345 678."],
+    ["empty", "en", "   \n "],
+  ])("rejects %s: [%s] %s", (reason, language, text) => {
+    expect(guardNarrative(text, language, "hanuiwon_visit")).toEqual({ ok: false, reason });
+  });
+
+  it("weekly allows at most 3 sentences; clinic narratives may be longer", () => {
+    const four = "Energy was steady. Sleep was good. Digestion was easy. Warmth improved.";
+    expect(guardNarrative(four, "en")).toEqual({ ok: false, reason: "too_many_sentences" });
+    expect(guardNarrative(four, "en", "weekly_reflection")).toEqual({ ok: false, reason: "too_many_sentences" });
+    expect(guardNarrative(four, "en", "obgyn_visit")).toEqual({ ok: true });
+    expect(guardNarrative("Energy was steady.\nSleep was good.\nDigestion was easy.\nWarmth improved", "en")).toMatchObject({
+      reason: "too_many_sentences",
+    });
+    expect(guardNarrative("에너지는 보통이었어요. 잠은 좋았어요. 소화도 편했어요. 손발도 따뜻했어요.", "ko")).toMatchObject({
+      reason: "too_many_sentences",
+    });
+    expect(guardNarrative("Energy was 2.5 times steadier. Sleep was good. Digestion was easy.", "en")).toEqual({ ok: true });
+  });
+
+  it("rejects more than 1200 characters for every kind", () => {
+    const long = `${"Energy felt steady and calm ".repeat(43)}.`;
+    expect(long.length).toBeGreaterThan(1200);
+    for (const kind of KINDS) expect(guardNarrative(long, "en", kind)).toEqual({ ok: false, reason: "too_long" });
+    expect(guardNarrative("a".repeat(1200), "en", "obgyn_visit")).toEqual({ ok: true });
+  });
+
+  it("checks full-width digits and compatibility forms after NFKC", () => {
+    expect(guardNarrative("Calmer after ２０２６-１２-０１.", "en")).toEqual({ ok: false, reason: "calendar_date" });
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* fallbackNarrative                                                   */
+/* ------------------------------------------------------------------ */
+
+describe("fallbackNarrative", () => {
+  it.each(KINDS.flatMap((k) => LANGUAGES.flatMap((l) => (["none", "no_data"] as const).map((v) => [k, l, v] as const))))(
+    "%s/%s/%s passes its own guard and states only stats counts",
+    (kind, language, variant) => {
+      const text = fallbackNarrative(kind, language, VARIANTS[variant]);
+      expect(guardNarrative(text, language, kind)).toEqual({ ok: true });
+      if (variant === "none") expect(text).toContain(language === "en" ? "22 of" : "30일 중 22일");
+    },
+  );
+
+  it("uses calm, specific wording", () => {
+    expect(fallbackNarrative("weekly_reflection", "en", VARIANTS.none)).toBe(
+      "You checked in on 22 of these 30 days, and every entry helps build a clearer picture. Take things at whatever pace feels right.",
+    );
+    expect(fallbackNarrative("weekly_reflection", "ko", VARIANTS.no_data)).toBe(
+      "이 기간에는 아직 기록이 없어요. 괜찮아요, 생각날 때 짧게 남겨도 충분해요.",
+    );
+    expect(fallbackNarrative("obgyn_visit", "en", VARIANTS.none)).toBe(
+      "The summary above lists what was logged on 22 of 30 days in this window. A written reflection was not prepared this time, so the table is a good place to start the conversation.",
+    );
+    expect(fallbackNarrative("hanuiwon_visit", "ko", VARIANTS.no_data)).toBe(
+      "위 요약표에 이 기간의 기록이 정리되어 있어요. 이번에는 서술 요약을 준비하지 않았으니, 표를 중심으로 이야기를 나눠 보시면 좋아요.",
+    );
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* runBrief                                                            */
+/* ------------------------------------------------------------------ */
+
+describe("runBrief", () => {
+  const NARRATIVE_SPLIT = /\n\n## (?:Reflection|기록 돌아보기)\n\n/u;
+
+  it.each(KINDS.flatMap((k) => LANGUAGES.map((l) => [k, l] as const)))(
+    "mock %s/%s succeeds with a guarded narrative",
+    async (kind, language) => {
+      const prepared = prepareBrief(seedInput(kind, language));
+      const result = await runBrief(prepared);
+      expect(result.fallback).toBe(false);
+      expect(result.modelUsed).toBe("mock:mock-v1");
+      if (kind === "weekly_reflection") {
+        expect(guardNarrative(result.contentMd, language)).toEqual({ ok: true });
+      } else {
+        const [head, rest] = result.contentMd.split(NARRATIVE_SPLIT);
+        expect(head).toBe(prepared.headerMd);
+        const [narrative, disclaimer] = rest.split("\n\n");
+        expect(guardNarrative(narrative, language, kind)).toEqual({ ok: true });
+        expect(disclaimer).toBe(
+          language === "en"
+            ? "_This brief summarizes logged observations only. It is not a diagnosis or treatment advice._"
+            : "_이 요약은 기록된 관찰만 정리한 것으로, 진단이나 치료 조언이 아니에요._",
+        );
+      }
+    },
+  );
+
+  it("mock narrative for an empty window is calm and passes the guard", async () => {
+    const result = await runBrief(prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7, stats: VARIANTS.no_data, notes: [] })));
+    expect(result.fallback).toBe(false);
+    expect(guardNarrative(result.contentMd, "en")).toEqual({ ok: true });
+  });
+
+  it("sends the prepared payload, the kind/language prompt, the brief schema and LLM_TIMEOUT_BRIEF_MS", async () => {
+    const spy = spyProvider(async () => ({ narrative: "  Energy was mostly steady.  " }));
+    const prepared = prepareBrief(baseInput({ kind: "hanuiwon_visit", language: "ko" }));
+    vi.stubEnv("LLM_TIMEOUT_BRIEF_MS", "3000");
+    const result = await runBrief(prepared, spy);
+    const [req] = spy.calls;
+    expect(req).toMatchObject({ task: "clinic_brief", jsonSchema: BRIEF_JSON_SCHEMA, timeoutMs: 3000 });
+    expect(req.system).toBe(BRIEF_SYSTEM_PROMPTS.hanuiwon_visit.ko);
+    expect(req.payload).toBe(prepared.payload);
+    // English text fails the Korean guard → template.
+    expect(result).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED });
+
+    vi.unstubAllEnvs();
+    const weekly = prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7 }));
+    const ok = await runBrief(weekly, spy);
+    expect(spy.calls[1]).toMatchObject({ task: "weekly_brief", timeoutMs: 25000 });
+    expect(ok).toEqual({ contentMd: "Energy was mostly steady.", modelUsed: "spy:spy-1", fallback: false });
+  });
+
+  const failing: Array<[string, () => Promise<unknown>]> = [
+    ["provider error", async () => Promise.reject(new Error("boom"))],
+    ["timeout", async () => Promise.reject(new LlmProviderError("timeout", "t"))],
+    ["invalid JSON", async () => "not json"],
+    ["schema mismatch", async () => ({ text: "Energy was steady." })],
+    ["guard rejection (forecast)", async () => ({ narrative: "Your next period may come soon." })],
+    ["guard rejection (guilt)", async () => ({ narrative: "You missed two doses this week." })],
+    ["empty narrative", async () => ({ narrative: "" })],
+  ];
+
+  it.each(failing)("falls back on %s (weekly)", async (_label, impl) => {
+    const prepared = prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7 }));
+    expect(await runBrief(prepared, spyProvider(impl))).toEqual({
+      contentMd: fallbackNarrative("weekly_reflection", "en", stats()),
+      modelUsed: FALLBACK_MODEL_USED,
+      fallback: true,
+    });
+  });
+
+  it.each(failing)("falls back on %s (clinic keeps the deterministic header)", async (_label, impl) => {
+    const prepared = prepareBrief(baseInput({ kind: "obgyn_visit", language: "ko" }));
+    const result = await runBrief(prepared, spyProvider(impl));
+    expect(result).toMatchObject({ modelUsed: FALLBACK_MODEL_USED, fallback: true });
+    expect(result.contentMd).toBe(
+      `${prepared.headerMd}\n\n## 기록 돌아보기\n\n${fallbackNarrative("obgyn_visit", "ko", stats())}\n\n_이 요약은 기록된 관찰만 정리한 것으로, 진단이나 치료 조언이 아니에요._`,
+    );
+  });
+
+  it("times out a hanging provider with a real abort (minimum brief timeout)", async () => {
+    vi.stubEnv("LLM_TIMEOUT_BRIEF_MS", "1000");
+    const hang = spyProvider(() => new Promise(() => undefined));
+    const start = performance.now();
+    const result = await runBrief(prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7 })), hang);
+    expect(result).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED });
+    expect(performance.now() - start).toBeLessThan(2000);
+    expect(hang.calls[0].signal.aborted).toBe(true);
+  });
+
+  it("falls back without calling the provider on an invalid env or a forged payload", async () => {
+    const spy = spyProvider(async () => ({ narrative: "Energy was steady." }));
+    const prepared = prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7 }));
+    vi.stubEnv("LLM_TIMEOUT_BRIEF_MS", "soon");
+    expect(await runBrief(prepared, spy)).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED });
+    vi.unstubAllEnvs();
+    const forged = { ...prepared, payload: Object.freeze({ json: prepared.payload.json }) as unknown as SanitizedLlmPayload };
+    expect(await runBrief(forged, spy)).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED });
+    expect(spy.calls).toHaveLength(0);
+  });
+
+  it("uses a stats-free template when the payload stats are unreadable, and never throws", async () => {
+    const odd = (json: unknown, kind: BriefKind, language: Language): PreparedBrief => ({
+      kind,
+      language,
+      lookbackDays: 7,
+      headerMd: kind === "weekly_reflection" ? "" : "# Header",
+      payload: toSanitizedLlmPayload(json, {}),
+      inputDigest: "x",
+    });
+    const fail = spyProvider(async () => Promise.reject(new Error("down")));
+    expect(await runBrief(odd({ stats: "nope" }, "weekly_reflection", "en"), fail)).toEqual({
+      contentMd: "Thank you for checking in this week. Take things at whatever pace feels right.",
+      modelUsed: FALLBACK_MODEL_USED,
+      fallback: true,
+    });
+    expect((await runBrief(odd(null, "weekly_reflection", "ko"), fail)).contentMd).toBe(
+      "이번 주도 기록해 주셔서 고마워요. 편한 속도로 이어 가면 충분해요.",
+    );
+    const clinic = await runBrief(odd(["x"], "hanuiwon_visit", "en"), fail);
+    expect(clinic.contentMd).toContain("# Header\n\n## Reflection\n\nThe summary above lists what was logged in this window.");
+    const broken = { ...odd({}, "weekly_reflection", "en"), payload: { json: "{" } as unknown as SanitizedLlmPayload };
+    await expect(runBrief(broken, fail)).resolves.toMatchObject({ fallback: true });
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Mock brief narrative                                                */
+/* ------------------------------------------------------------------ */
+
+describe("mockBriefNarrative", () => {
+  const rates = (over: Partial<WindowStats["constitutionalTrends"]["rateDelta"]>) => {
+    const base = stats();
+    const flat = { coldHandsFeet: 0, lowerAbdomenCold: 0, digestionGood: 0, sleepGood: 0, bloating: 0, pelvicTwinge: null };
+    return { ...base.constitutionalTrends, rateDelta: { ...flat, ...over } };
+  };
+  const narrative = (kind: BriefKind, language: Language, s: WindowStats) => {
+    const text = mockBriefNarrative({ kind, language, stats: s });
+    if (text === null) throw new Error("expected a narrative");
+    expect(guardNarrative(text, language, kind)).toEqual({ ok: true });
+    return text;
+  };
+
+  it.each<[Language, Partial<WindowStats>, string]>([
+    ["en", { constitutionalTrends: rates({ digestionGood: 0.2 }) }, "In the second half, good digestion showed up a little more often."],
+    ["ko", { constitutionalTrends: rates({ digestionGood: 0.2 }) }, "후반부에는 편한 소화가 조금 더 자주 나타났어요."],
+    ["ko", { constitutionalTrends: rates({ bloating: -0.1 }) }, "후반부에는 더부룩함이 조금 덜 나타났어요."],
+    ["en", { constitutionalTrends: rates({}) }, "Body signals stayed fairly steady across the window."],
+    ["ko", { constitutionalTrends: rates({}) }, "몸 신호는 기간 내내 비교적 비슷했어요."],
+    ["en", { energyDistribution: { low: 1, steady: 2, good: 5 } }, "Energy felt mostly good on the days you noted it."],
+    ["ko", { energyDistribution: { low: 6, steady: 2, good: 5 } }, "기록한 날의 에너지는 조금 낮은 편이었어요."],
+    ["en", { energyDistribution: { low: 3, steady: 3, good: 3 } }, "Energy was mostly steady on the days you noted it."],
+  ])("[%s] case %# → %s", (language, over, sentence) => {
+    expect(narrative("weekly_reflection", language, stats(over))).toContain(sentence);
+  });
+
+  it("omits the energy sentence when no energy was logged", () => {
+    const text = narrative("obgyn_visit", "en", stats({ energyDistribution: { low: 0, steady: 0, good: 0 } }));
+    expect(text).toBe(
+      "For this OB/GYN visit, your logs cover 22 of 30 days. In the second half, cold hands and feet showed up a little less often.",
+    );
+  });
+
+  it("calm empty-window text in both languages", () => {
+    expect(narrative("weekly_reflection", "ko", VARIANTS.no_data)).toBe("이 기간에는 아직 기록이 없어요. 괜찮아요, 생각날 때 짧게 남겨도 충분해요.");
+    expect(narrative("hanuiwon_visit", "en", VARIANTS.no_data)).toMatch(/^There are no check-ins in this window yet/u);
+  });
+
+  it("returns null for an unreadable payload", () => {
+    expect(mockBriefNarrative(null)).toBeNull();
+    expect(mockBriefNarrative({ kind: "weekly_reflection", language: "fr", stats: stats() })).toBeNull();
+  });
+});

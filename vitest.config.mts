@@ -48,7 +48,7 @@ export default defineConfig({
     coverage: {
       provider: "v8",
       // Deterministic engines + PII scrubber must be fully covered (SPEC §4, §9 M2).
-      include: ["lib/domain/**/*.ts", "lib/ai/sanitize.ts"],
+      include: ["lib/domain/**/*.ts", "lib/ai/**/*.ts"],
       exclude: ["lib/domain/types.ts"],
       reporter: ["text", "text-summary"],
       thresholds: {

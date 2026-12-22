@@ -29,6 +29,22 @@ export function jsonError(code: ApiErrorCode, message: string, status: number): 
   return NextResponse.json({ error: { code, message } }, withNoStore({ status }));
 }
 
+/** HTTP status for each ApiError code. */
+export const API_ERROR_STATUS: Readonly<Record<ApiErrorCode, number>> = {
+  unauthorized: 401,
+  forbidden: 403,
+  validation_error: 400,
+  not_found: 404,
+  conflict: 409,
+  not_implemented: 501,
+  internal_error: 500,
+};
+
+/** ApiError JSON with the status that matches `code`. */
+export function jsonErrorFor(code: ApiErrorCode, message: string): NextResponse<ApiError> {
+  return jsonError(code, message, API_ERROR_STATUS[code]);
+}
+
 /** Logs the real error server-side and returns a generic 500. */
 export function internalError(err: unknown, context = "api"): NextResponse<ApiError> {
   const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
@@ -164,4 +180,25 @@ export async function parseJsonBody<S extends z.ZodType>(
     };
   }
   return { ok: true, data: result.data };
+}
+
+/**
+ * Validates already-extracted values (route params, or query values picked from
+ * URLSearchParams) against a schema. Failure → 400 validation_error with the
+ * zod issue summary (paths and rules only, never the values).
+ */
+export function parseInput<S extends z.ZodType>(input: unknown, schema: S, what: string): ParseResult<z.output<S>> {
+  const result = schema.safeParse(input);
+  if (!result.success) {
+    return {
+      ok: false,
+      response: jsonError("validation_error", `Invalid ${what}: ${summarizeZodIssues(result.error.issues)}`, 400),
+    };
+  }
+  return { ok: true, data: result.data };
+}
+
+/** First value of each named query parameter (absent → undefined) for zod parsing. */
+export function pickQuery(searchParams: URLSearchParams, keys: readonly string[]): Record<string, string | undefined> {
+  return Object.fromEntries(keys.map((key) => [key, searchParams.get(key) ?? undefined]));
 }
