@@ -94,9 +94,60 @@
   }
 }
 
+/* Print / Save PDF (/briefs): white page, no nav or controls, tables that read cleanly on paper. */
 @media print {
+  @page {
+    margin: 16mm 14mm;
+  }
+
   html,
   body {
     background: #ffffff;
+    color: #242826;
+  }
+
+  .brief-doc {
+    font-size: 11pt;
+    line-height: 1.5;
+  }
+
+  .brief-doc h3,
+  .brief-doc h4,
+  .brief-doc h5,
+  .brief-doc h6 {
+    break-after: avoid;
+  }
+
+  .brief-doc .brief-table-wrap {
+    overflow: visible;
+    border-radius: 0;
+  }
+
+  .brief-doc table {
+    border: 1px solid #b9b3a8;
+  }
+
+  .brief-doc thead {
+    display: table-header-group;
+  }
+
+  .brief-doc tr {
+    break-inside: avoid;
+    border-color: #b9b3a8;
+  }
+
+  .brief-doc th,
+  .brief-doc td {
+    border: 1px solid #b9b3a8;
+  }
+
+  .brief-doc .brief-callout {
+    break-inside: avoid;
+  }
+
+  .brief-doc li,
+  .brief-doc p {
+    orphans: 3;
+    widows: 3;
   }
 }

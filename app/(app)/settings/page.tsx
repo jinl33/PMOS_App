@@ -1,6 +1,6 @@
 import { Suspense } from "react";
 import { PageSkeleton } from "@/components/Skeleton";
-import { requirePageUser } from "@/lib/auth/page";
+import { requirePageUserAtRequest } from "@/app/_lib/pageAuth";
 import { pagePath, type SearchParamsRecord } from "../../_lib/nextPath";
 import SettingsView from "./SettingsView";
 
@@ -14,6 +14,6 @@ export default function SettingsPage({ searchParams }: PageProps<"/settings">) {
 }
 
 async function SettingsGate({ searchParams }: { searchParams: Promise<SearchParamsRecord> }) {
-  await requirePageUser(pagePath("/settings", await searchParams));
+  await requirePageUserAtRequest(pagePath("/settings", await searchParams));
   return <SettingsView />;
 }

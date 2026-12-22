@@ -2,7 +2,7 @@ import { Suspense, type ReactNode } from "react";
 import BottomNav from "@/components/BottomNav";
 import { LocaleProvider } from "@/components/LocaleProvider";
 import { AppShellSkeleton } from "@/components/Skeleton";
-import { requirePageUser } from "@/lib/auth/page";
+import { requirePageUserAtRequest } from "@/app/_lib/pageAuth";
 import { getLocale } from "@/lib/i18n/server";
 
 /**
@@ -22,12 +22,12 @@ export default function AppLayout({ children }: { children: ReactNode }) {
 }
 
 async function AuthedFrame({ children }: { children: ReactNode }) {
-  await requirePageUser();
+  await requirePageUserAtRequest();
   const locale = await getLocale();
   return (
     <LocaleProvider initialLocale={locale}>
-      <div className="mx-auto flex min-h-dvh w-full max-w-md flex-col px-safe">
-        <main id="main" className="flex flex-1 flex-col px-5 pt-safe pb-nav">
+      <div className="mx-auto flex min-h-dvh w-full max-w-md flex-col px-safe print:min-h-0 print:max-w-none print:px-0">
+        <main id="main" className="flex flex-1 flex-col px-5 pt-safe pb-nav print:p-0">
           {children}
         </main>
       </div>

@@ -17,3 +17,13 @@ export function formatIsoDate(
     new Date(Date.UTC(year, month - 1, day, 12)),
   );
 }
+
+/** Formats an ISO timestamp (e.g., a brief's createdAt) as a short date and time on this device. */
+export function formatTimestamp(iso: string, locale: Locale): string {
+  return new Intl.DateTimeFormat(INTL_LOCALE[locale], {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(new Date(iso));
+}

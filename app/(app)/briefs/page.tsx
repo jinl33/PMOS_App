@@ -1,10 +1,10 @@
 import { Suspense } from "react";
-import Placeholder from "@/components/Placeholder";
+import BriefsView from "@/components/briefs/BriefsView";
 import { PageSkeleton } from "@/components/Skeleton";
-import { requirePageUser } from "@/lib/auth/page";
+import { requirePageUserAtRequest } from "@/app/_lib/pageAuth";
 import { pagePath, type SearchParamsRecord } from "../../_lib/nextPath";
 
-/** Briefs — weekly reflection + clinic briefs (built in M4 screen 4). */
+/** Briefs — weekly reflection + 한의원 / OB/GYN visit briefs (SPEC §7). */
 export default function BriefsPage({ searchParams }: PageProps<"/briefs">) {
   return (
     <Suspense fallback={<PageSkeleton />}>
@@ -14,6 +14,6 @@ export default function BriefsPage({ searchParams }: PageProps<"/briefs">) {
 }
 
 async function BriefsGate({ searchParams }: { searchParams: Promise<SearchParamsRecord> }) {
-  await requirePageUser(pagePath("/briefs", await searchParams));
-  return <Placeholder section="briefs" />;
+  await requirePageUserAtRequest(pagePath("/briefs", await searchParams));
+  return <BriefsView />;
 }
