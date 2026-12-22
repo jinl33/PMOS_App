@@ -304,7 +304,7 @@ Text: #242826 (charcoal) and #68706C (muted stone)
 
 Touch Targets: Minimum 48px height for all daily check-in buttons; thumb-reachable bottom navigation bar (Today, Timeline, Briefs, Settings).
 
-Bilingual UI Toggle: Support instant KR / EN UI label switching stored in localStorage so both the partner (Korean or English) and clinicians can read comfortably.
+Bilingual UI Toggle: Support instant KR / EN UI label switching. The preference lives in a `pmos_lang` cookie (authoritative, so server components render the right language; default ko) mirrored to localStorage, so both the partner (Korean or English) and clinicians can read comfortably.
 
 Core Screens (4 Routes)
 /login (Passcode Gate): Minimal passcode/passphrase entry (minimum 8 characters recommended; see §10); remembers device for 30 days via secure cookie. The post-login `next` redirect accepts same-origin paths only.

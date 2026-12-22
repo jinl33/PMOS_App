@@ -1,18 +1,102 @@
 @import "tailwindcss";
 
-/* Calm palette (SPEC §7). Frontend extends these tokens in Milestone 4. */
+/*
+ * Calm palette (SPEC §7). Terracotta is the ONLY warning tint; there is no red
+ * anywhere in the UI. Soft tints are the same hues mixed toward white.
+ */
 @theme {
-  --color-alabaster: #faf9f6;
-  --color-card: #ffffff;
-  --color-card-border: #e8e4dc;
-  --color-sage: #557163;
-  --color-terracotta: #c78a5b;
-  --color-charcoal: #242826;
-  --color-stone: #68706c;
+  --color-alabaster: #faf9f6; /* page background */
+  --color-card: #ffffff; /* card surface */
+  --color-card-border: #e8e4dc; /* subtle card / control border */
+  --color-sage: #557163; /* primary accent */
+  --color-sage-soft: #e9efeb; /* selected-control fill (sage tint) */
+  --color-sage-deep: #45604f; /* pressed primary */
+  --color-terracotta: #c78a5b; /* the only warning tint */
+  --color-terracotta-soft: #f7ede4; /* calm banner fill (terracotta tint) */
+  --color-charcoal: #242826; /* primary text */
+  --color-stone: #68706c; /* secondary text */
+  --color-mist: #f2efe9; /* skeleton / quiet fill */
+
+  --font-sans:
+    system-ui, -apple-system, "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR", "Malgun Gothic",
+    sans-serif;
+
+  /* Bottom navigation height, excluding the device safe area. */
+  --spacing-nav: 4.25rem;
 }
 
-body {
-  background: var(--color-alabaster);
-  color: var(--color-charcoal);
-  font-family: system-ui, -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    background: var(--color-alabaster);
+  }
+
+  body {
+    background: var(--color-alabaster);
+    color: var(--color-charcoal);
+    font-family: var(--font-sans);
+    font-size: 1rem;
+    line-height: 1.55;
+    word-break: keep-all; /* keep Korean words intact when wrapping */
+    overflow-wrap: anywhere;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1,
+  h2,
+  h3 {
+    line-height: 1.3;
+    letter-spacing: -0.01em;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-sage);
+    outline-offset: 2px;
+    border-radius: 0.5rem;
+  }
+
+  button,
+  [role="button"],
+  [role="radio"],
+  [role="switch"],
+  a {
+    touch-action: manipulation;
+  }
+
+  button:disabled {
+    cursor: default;
+  }
+}
+
+/* Safe-area helpers for the standalone PWA (viewport-fit=cover). */
+@utility pt-safe {
+  padding-top: max(env(safe-area-inset-top), 0px);
+}
+@utility pb-safe {
+  padding-bottom: max(env(safe-area-inset-bottom), 0px);
+}
+@utility px-safe {
+  padding-left: max(env(safe-area-inset-left), 0px);
+  padding-right: max(env(safe-area-inset-right), 0px);
+}
+/* Room for the fixed bottom nav plus the home-indicator inset. */
+@utility pb-nav {
+  padding-bottom: calc(var(--spacing-nav) + env(safe-area-inset-bottom) + 1.5rem);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+@media print {
+  html,
+  body {
+    background: #ffffff;
+  }
 }
