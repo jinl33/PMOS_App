@@ -1,0 +1,19 @@
+import type { IsoDate } from "@/lib/domain/types";
+import type { Locale } from "@/lib/i18n/strings";
+
+const INTL_LOCALE: Record<Locale, string> = { ko: "ko-KR", en: "en-US" };
+
+/**
+ * Formats a calendar date for display. The date is pinned to 12:00 UTC and
+ * formatted in UTC, so the device time zone can never shift it by a day.
+ */
+export function formatIsoDate(
+  date: IsoDate,
+  locale: Locale,
+  options: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", weekday: "short" },
+): string {
+  const [year, month, day] = date.split("-").map(Number);
+  return new Intl.DateTimeFormat(INTL_LOCALE[locale], { ...options, timeZone: "UTC" }).format(
+    new Date(Date.UTC(year, month - 1, day, 12)),
+  );
+}

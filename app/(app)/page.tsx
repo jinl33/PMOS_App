@@ -1,10 +1,10 @@
 import { Suspense } from "react";
-import Placeholder from "@/components/Placeholder";
 import { PageSkeleton } from "@/components/Skeleton";
+import TodayView from "@/components/today/TodayView";
 import { requirePageUser } from "@/lib/auth/page";
 import { pagePath, type SearchParamsRecord } from "../_lib/nextPath";
 
-/** Today — 10-second check-in (built in M4 screen 2). */
+/** Today — 10-second check-in (SPEC §7). Data loads client-side from /api/today. */
 export default function TodayPage({ searchParams }: PageProps<"/">) {
   return (
     <Suspense fallback={<PageSkeleton />}>
@@ -15,5 +15,5 @@ export default function TodayPage({ searchParams }: PageProps<"/">) {
 
 async function TodayGate({ searchParams }: { searchParams: Promise<SearchParamsRecord> }) {
   await requirePageUser(pagePath("/", await searchParams));
-  return <Placeholder section="home" />;
+  return <TodayView />;
 }
