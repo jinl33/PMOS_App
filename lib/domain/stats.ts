@@ -12,7 +12,7 @@
  *   supplement names) must pass lib/ai/sanitize.ts before any LLM call.
  */
 import { computeAmenorrheaState } from "./amenorrhea";
-import { addDays, assertIsoDate, compareIsoDate, diffDays, isWithin } from "./dates";
+import { addDays, assertIsoDate, compareIsoDate, diffDays, isWithin, maxIsoDate } from "./dates";
 import { round2 } from "./numbers";
 import { assertRegimenDates, compareRegimenSummary, compareText, toRegimenSummary } from "./regimens";
 import {
@@ -21,6 +21,7 @@ import {
   type ComputeWindowStats,
   type DailyLog,
   type IsoDate,
+  type Regimen,
   type WindowStats,
 } from "./types";
 
@@ -156,6 +157,22 @@ function supplementDays(chronologicalLogs: ReadonlyArray<DailyLog>): WindowStats
   return [...tallies.values()].sort((a, b) => b.days - a.days || compareText(a.name, b.name));
 }
 
+/**
+ * Exact pill discontinuation date (SPEC §5.3): the latest endedAt among
+ * isBaselinePillStop regimens with startedAt <= dateTo and endedAt <= dateTo.
+ * Uses ALL regimens, so a stop before dateFrom (or one that lost the anchor to
+ * a later bleed) is still reported. null when none qualifies.
+ */
+function latestPillStopDate(regimens: ReadonlyArray<Regimen>, dateTo: IsoDate): IsoDate | null {
+  let latest: IsoDate | null = null;
+  for (const r of regimens) {
+    if (r.isBaselinePillStop && r.startedAt <= dateTo && r.endedAt !== null && r.endedAt <= dateTo) {
+      latest = maxIsoDate(latest, r.endedAt);
+    }
+  }
+  return latest;
+}
+
 export const computeWindowStats: ComputeWindowStats = ({ dateFrom, dateTo, logs, regimens }) => {
   const totalDaysInWindow = diffDays(dateTo, dateFrom) + 1; // throws RangeError on an invalid date
   if (totalDaysInWindow < 1) throw new RangeError("computeWindowStats: dateFrom must be on or before dateTo");
@@ -208,6 +225,7 @@ export const computeWindowStats: ComputeWindowStats = ({ dateFrom, dateTo, logs,
     anchorDate: amenorrhea.anchorDate,
     guardrailLevel: amenorrhea.guardrailLevel,
     countSuppressedReason: amenorrhea.countSuppressedReason,
+    pillStopDate: latestPillStopDate(regimens, dateTo),
     hanYakAdherence: { daysWithAnyDose, daysWithFullTwoDoses, totalPouchesLogged },
     energyDistribution: { low: countEnergy(1), steady: countEnergy(2), good: countEnergy(3) },
     cycleEvents: windowLogs.flatMap((log) =>

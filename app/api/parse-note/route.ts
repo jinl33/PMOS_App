@@ -26,14 +26,16 @@ const fallbackResponse = (log: DailyLog, language: Language): ParseNoteResponse 
 
 /**
  * POST /api/parse-note — cookie (same-origin) or Shortcut bearer (SPEC §5.1).
+ * 0. Load every regimen of the user and build the ScrubContext. A failure here
+ *    is a plain 500 with nothing written, so a client retry cannot double-append.
  * 1. Append rawNote to the day's raw_note and commit (never lose input). An
  *    append past RAW_NOTE_STORED_MAX_CHARS → 400 validation_error, nothing written.
  * 2. Call the LLM outside any transaction, with a sanitized "today so far"
- *    built from the row as it was before step 1 and a ScrubContext built from
- *    every regimen of the user.
+ *    built from the row as it was before step 1.
  * 3. On success, merge onto the freshly locked row in a second transaction.
- * Any failure after step 1 answers 200 'fallback' with the calm message; the
- * note stays saved. Logs carry the reason and model only, never note text.
+ * Every failure after step 1 (context build, LLM, merge, anything unexpected)
+ * answers 200 'fallback' with the calm message; the note stays saved. Logs
+ * carry the stage, reason, model or error name only, never note text.
  * `existingLog` is accepted but ignored: the stored row is the merge base.
  */
 export const POST = withApiErrors(CONTEXT, async (request: NextRequest) => {
@@ -45,31 +47,30 @@ export const POST = withApiErrors(CONTEXT, async (request: NextRequest) => {
   const { logDate, rawNote } = body.data;
   const language = body.data.language ?? DEFAULT_LANGUAGE;
 
+  // Step 0: before any write.
+  const ctx = buildScrubContext(await listRegimens(auth.userId));
+
   // Phase 1: committed before any LLM work. A note that would overflow the
   // stored cap is rejected with nothing written and no LLM call.
   const appended = await appendRawNote(auth.userId, logDate, rawNote);
   if (!appended.ok) return jsonErrorFor(appended.code, appended.message);
   const saved = appended.value;
 
-  const ctx = buildScrubContext(await listRegimens(auth.userId));
-  let dayContext: LlmDayContext | null;
+  // From here on the note is saved: every failure is the calm fallback.
+  let stage: "context" | "llm" | "merge" = "context";
   try {
-    dayContext = sanitizeDayContext(saved.previous, ctx);
-  } catch (err) {
-    unstable_rethrow(err);
-    console.warn(`[${CONTEXT}] LLM fallback: reason=context_build_failed`);
-    return jsonOk<ParseNoteResponse>(fallbackResponse(saved.log, language));
-  }
+    const dayContext: LlmDayContext | null = sanitizeDayContext(saved.previous, ctx);
 
-  // Phase 2: outside any transaction; never throws, applies LLM_TIMEOUT_PARSE_MS.
-  const result: ParseNoteLlmResult = await parseNoteWithLlm({ rawNote, dayContext, ctx });
-  if (result.status === "fallback") {
-    console.warn(`[${CONTEXT}] LLM fallback: reason=${result.reason} model=${result.modelUsed}`);
-    return jsonOk<ParseNoteResponse>(fallbackResponse(saved.log, language));
-  }
+    // Phase 2: outside any transaction; never throws, applies LLM_TIMEOUT_PARSE_MS.
+    stage = "llm";
+    const result: ParseNoteLlmResult = await parseNoteWithLlm({ rawNote, dayContext, ctx });
+    if (result.status === "fallback") {
+      console.warn(`[${CONTEXT}] LLM fallback: reason=${result.reason} model=${result.modelUsed}`);
+      return jsonOk<ParseNoteResponse>(fallbackResponse(saved.log, language));
+    }
 
-  // Phase 3: merge onto the fresh row. The note is already saved, so a failure here is still a calm fallback.
-  try {
+    // Phase 3: merge onto the freshly locked row.
+    stage = "merge";
     const merged = await applyParsedMerge(auth.userId, logDate, result.parsed);
     return jsonOk<ParseNoteResponse>({
       status: "parsed",
@@ -81,7 +82,7 @@ export const POST = withApiErrors(CONTEXT, async (request: NextRequest) => {
   } catch (err) {
     unstable_rethrow(err);
     const name = err instanceof Error ? err.name : typeof err;
-    console.error(`[${CONTEXT}] merge failed (${name}); note kept, serving fallback`);
+    console.error(`[${CONTEXT}] LLM fallback: reason=${stage}_failed (${name}); note kept`);
     return jsonOk<ParseNoteResponse>(fallbackResponse(saved.log, language));
   }
 });

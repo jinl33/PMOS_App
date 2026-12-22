@@ -231,6 +231,7 @@ const EXPECTED: WindowStats = {
   anchorDate: "2026-02-20",
   guardrailLevel: "none",
   countSuppressedReason: null,
+  pillStopDate: "2026-01-10", // PILL ended before the window; the natural period still wins the anchor
   hanYakAdherence: { daysWithAnyDose: 3, daysWithFullTwoDoses: 2, totalPouchesLogged: 6 },
   energyDistribution: { low: 1, steady: 2, good: 2 },
   cycleEvents: [
@@ -499,6 +500,7 @@ describe("computeWindowStats: window bounds", () => {
       anchorDate: "2025-12-01",
       guardrailLevel: "obgyn_check_nudge",
       countSuppressedReason: null,
+      pillStopDate: null,
       hanYakAdherence: { daysWithAnyDose: 0, daysWithFullTwoDoses: 0, totalPouchesLogged: 0 },
       energyDistribution: { low: 0, steady: 0, good: 0 },
       cycleEvents: [],
@@ -1024,5 +1026,45 @@ describe("computeWindowStats: seed scenarios", () => {
     expect(stats.hanYakAdherence.totalPouchesLogged).toBe(inWindow.reduce((sum, l) => sum + (l.hanYakDoses ?? 0), 0));
     expect(stats.activeRegimens.map((r) => r.label)).toContain("한약 Batch #2");
     expect(JSON.stringify(stats)).not.toContain("가상테스트한의원");
+  });
+});
+
+describe("computeWindowStats: pillStopDate (SPEC §5.3)", () => {
+  const pill = (over: Partial<Regimen>) =>
+    regimen({ type: "western_med", label: "OC", startedAt: "2026-01-01", isBaselinePillStop: true, ...over });
+  const D_TO = "2026-12-21";
+  const D_FROM = addDays(D_TO, -29);
+  const stopDate = (regimens: Regimen[], logs: DailyLog[] = []) =>
+    run({ dateFrom: D_FROM, dateTo: D_TO, logs, regimens }).pillStopDate;
+
+  it("keeps a pill stop before the window even when a later withdrawal bleed wins the anchor", () => {
+    const stats = run({
+      dateFrom: D_FROM,
+      dateTo: D_TO,
+      logs: [log("2026-09-05", { cycleSignal: "withdrawal_bleed" })],
+      regimens: [pill({ endedAt: "2026-09-01" })],
+    });
+    expect(stats).toMatchObject({ anchorType: "withdrawal_bleed", anchorDate: "2026-09-05", pillStopDate: "2026-09-01" });
+    expect(stats.activeRegimens).toEqual([]);
+    expect(stats.regimenChanges).toEqual([]);
+  });
+
+  it("is null with no pill regimen, a still-active pill, or a non-baseline pill", () => {
+    expect(stopDate([])).toBeNull();
+    expect(stopDate([pill({ endedAt: null })])).toBeNull();
+    expect(stopDate([pill({ endedAt: "2026-09-01", isBaselinePillStop: false })])).toBeNull();
+  });
+
+  it("takes the latest qualifying endedAt, in any input order", () => {
+    const regimens = [pill({ endedAt: "2026-05-01" }), pill({ startedAt: "2026-06-01", endedAt: "2026-11-30" }), pill({ endedAt: "2026-08-15" })];
+    expect(stopDate(regimens)).toBe("2026-11-30");
+    expect(stopDate([...regimens].reverse())).toBe("2026-11-30");
+  });
+
+  it("ignores stops after dateTo and pills started after dateTo; a stop on dateTo counts", () => {
+    expect(stopDate([pill({ endedAt: "2026-12-22" })])).toBeNull();
+    expect(stopDate([pill({ endedAt: "2026-12-25" }), pill({ endedAt: "2026-10-01" })])).toBe("2026-10-01");
+    expect(stopDate([pill({ startedAt: "2026-12-22", endedAt: "2026-12-20" })])).toBeNull();
+    expect(stopDate([pill({ endedAt: D_TO })])).toBe(D_TO);
   });
 });

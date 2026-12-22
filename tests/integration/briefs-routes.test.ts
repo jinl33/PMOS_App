@@ -10,7 +10,7 @@ import { PATCH as patchRegimen } from "@/app/api/regimens/[id]/route";
 import { PUT as putLog } from "@/app/api/logs/[date]/route";
 import { closePool, getPool } from "@/db";
 import * as generateBrief from "@/lib/ai/generateBrief";
-import { createMockProvider } from "@/lib/ai/mockProvider";
+import { createMockProvider, MOCK_MODEL } from "@/lib/ai/mockProvider";
 import { __setLlmProviderForTests, type LlmJsonRequest, type LlmProvider } from "@/lib/ai/provider";
 import { PiiLeakError } from "@/lib/ai/sanitize";
 import { BriefResponseSchema, BriefSchema, type BriefResponse } from "@/lib/domain/types";
@@ -37,7 +37,7 @@ vi.mock("@/lib/ai/generateBrief", async (importOriginal) => {
 
 const DAY = "2026-12-01";
 const WEEK_FROM = "2026-11-25";
-const MOCK_MODEL_USED = "mock:mock-v1";
+const MOCK_MODEL_USED = `mock:${MOCK_MODEL}`;
 const { FALLBACK_MODEL_USED } = generateBrief;
 
 type Json = Record<string, unknown>;
@@ -62,13 +62,21 @@ async function ok(res: Response | Promise<Response>): Promise<BriefResponse> {
 
 const OBGYN_30 = { briefType: "obgyn_visit", lookbackDays: 30, language: "en", dateTo: DAY };
 
-/** Records every request, then answers with `answer` (default: the real offline mock provider). */
-function spyProvider(answer?: (req: LlmJsonRequest) => Promise<unknown> | unknown) {
+/**
+ * Records every request, then answers with `answer` (default: the real offline
+ * mock provider). It reports the mock's own identity ("mock:mock-v1") unless
+ * `identity` says otherwise, because the cache only reuses the current
+ * provider's rows.
+ */
+function spyProvider(
+  answer?: (req: LlmJsonRequest) => Promise<unknown> | unknown,
+  identity: { name: string; model: string } = { name: "mock", model: MOCK_MODEL },
+) {
   const mock = createMockProvider();
   const calls: LlmJsonRequest[] = [];
   const provider: LlmProvider = {
-    name: "spy",
-    model: "spy-1",
+    name: identity.name,
+    model: identity.model,
     async generateJson(req) {
       calls.push(req);
       return answer ? answer(req) : mock.generateJson(req);
@@ -199,6 +207,51 @@ describe("POST /api/briefs/weekly", () => {
     expect((await ok(weekly())).cached).toBe(false);
   });
 
+  it("a provider switch busts the cache; the same provider still hits; switching back reuses its own row", async () => {
+    const mockBrief = await ok(weekly());
+    expect(mockBrief.brief.modelUsed).toBe(MOCK_MODEL_USED);
+
+    const gemini = spyProvider(undefined, { name: "gemini", model: "gemini-2.5-flash" });
+    __setLlmProviderForTests(gemini.provider);
+    const switched = await ok(weekly());
+    expect(switched.cached).toBe(false);
+    expect(switched.brief.modelUsed).toBe("gemini:gemini-2.5-flash");
+    expect(gemini.calls).toHaveLength(1);
+
+    const again = await ok(weekly());
+    expect(again.cached).toBe(true);
+    expect(again.brief.id).toBe(switched.brief.id);
+    expect(gemini.calls).toHaveLength(1);
+
+    __setLlmProviderForTests(null);
+    const back = await ok(weekly());
+    expect(back.cached).toBe(true);
+    expect(back.brief.id).toBe(mockBrief.brief.id);
+    expect(await rowCount("generated_briefs", USER)).toBe(2);
+  });
+
+  it("a model switch under the same provider name busts the cache", async () => {
+    await ok(clinic(OBGYN_30));
+    const v2 = spyProvider(undefined, { name: "mock", model: "mock-v2" });
+    __setLlmProviderForTests(v2.provider);
+    const res = await ok(clinic(OBGYN_30));
+    expect(res.cached).toBe(false);
+    expect(res.brief.modelUsed).toBe("mock:mock-v2");
+    expect(v2.calls).toHaveLength(1);
+  });
+
+  it("an invalid LLM env reuses nothing (serves the template, stored as fallback)", async () => {
+    const first = await ok(weekly());
+    vi.stubEnv("LLM_PROVIDER", "not-a-provider");
+    const res = await ok(weekly());
+    expect(res.cached).toBe(false);
+    expect(res.brief.id).not.toBe(first.brief.id);
+    expect(res.brief.modelUsed).toBe(FALLBACK_MODEL_USED);
+    vi.unstubAllEnvs();
+    stubIntegrationEnv();
+    expect((await ok(weekly())).brief.id).toBe(first.brief.id);
+  });
+
   it("forceRegenerate busts the cache; the newest row is then the cached one", async () => {
     const first = await ok(weekly());
     const forced = await ok(weekly({ dateTo: DAY, language: "en", forceRegenerate: true }));
@@ -279,6 +332,26 @@ describe("brief fallback (template) rows are never served from cache", () => {
     const { brief } = await ok(weekly());
     expect(brief.modelUsed).toBe(FALLBACK_MODEL_USED);
     expect(brief.contentMd).not.toContain("2026-12-15");
+  });
+
+  it("logs only the fallbackReason when a fallback is stored: provider_error", async () => {
+    __setLlmProviderForTests(spyProvider(() => Promise.reject(new Error("HTTP 503 upstream secret-detail"))).provider);
+    const { brief } = await ok(clinic(OBGYN_30));
+    expect(brief.modelUsed).toBe(FALLBACK_MODEL_USED);
+    const lines = warn.mock.calls.map((args) => args.join(" "));
+    expect(lines).toEqual(["[briefs/clinic] brief fallback stored: reason=provider_error"]);
+  });
+
+  it("logs only the fallbackReason when a fallback is stored: guard_rejected", async () => {
+    const narrative = "Your period might come back soon.";
+    const { provider, calls } = spyProvider(() => ({ narrative }));
+    __setLlmProviderForTests(provider);
+    const { brief } = await ok(weekly());
+    expect(calls).toHaveLength(1);
+    expect(brief.modelUsed).toBe(FALLBACK_MODEL_USED);
+    expect(brief.contentMd).not.toContain(narrative);
+    const lines = warn.mock.calls.map((args) => args.join(" "));
+    expect(lines).toEqual(["[briefs/weekly] brief fallback stored: reason=guard_rejected"]);
   });
 
   it.each([
@@ -417,6 +490,50 @@ describe("POST /api/briefs/clinic", () => {
     const { brief } = await ok(clinic(OBGYN_30));
     expect(brief.computedStats.daysLogged).toBe(0);
     expect(brief.contentMd).not.toMatch(/Day\s*null|\bnull\b|N\/A/);
+  });
+});
+
+describe("pill stop + withdrawal bleed (obgyn header)", () => {
+  const DATE_TO = "2026-12-21";
+
+  it.each([
+    ["en", "| Pill stop date | 2026-09-01 |", "| Count starts from | Withdrawal bleed · 2026-09-05 |"],
+    ["ko", "| 피임약 중단일 | 2026-09-01 |", "| 기준일 | 소퇴성 출혈 · 2026-09-05 |"],
+  ] as const)("%s: header shows the pill-stop date row and the withdrawal-bleed anchor", async (language, pillRow, anchorRow) => {
+    await resetDb();
+    await insertRegimen(USER, {
+      type: "western_med",
+      label: "Pill",
+      startedAt: "2025-03-01",
+      endedAt: "2026-09-01",
+      isBaselinePillStop: true,
+    });
+    await insertLog(USER, "2026-09-05", { cycleSignal: "withdrawal_bleed" });
+    await insertLog(USER, "2026-12-20", { hanYakDoses: 2, energyLevel: 2, rawNote: "컨디션 좋음" });
+    const { provider, calls } = spyProvider();
+    __setLlmProviderForTests(provider);
+
+    const { brief } = await ok(clinic({ briefType: "obgyn_visit", lookbackDays: 30, language, dateTo: DATE_TO }));
+
+    expect(brief.dateFrom).toBe("2026-11-22");
+    expect(brief.computedStats).toMatchObject({
+      pillStopDate: "2026-09-01",
+      anchorType: "withdrawal_bleed",
+      anchorDate: "2026-09-05",
+      daysWithoutNaturalBleed: 107,
+      guardrailLevel: "obgyn_check_nudge",
+      countSuppressedReason: null,
+    });
+    const header = generateBrief.renderClinicHeaderMd(brief.computedStats, "obgyn_visit", language, 30);
+    expect(brief.contentMd.startsWith(header)).toBe(true);
+    expect(header).toContain(pillRow);
+    expect(header).toContain(anchorRow);
+    expect(header).toContain("107");
+    // Day counts, anchors and the pill-stop date stay out of the LLM payload (v2 allowlist).
+    expect(calls).toHaveLength(1);
+    expect(calls[0].payload.json).not.toContain("2026-09-01");
+    expect(calls[0].payload.json).not.toContain("2026-09-05");
+    expect(calls[0].payload.json).not.toMatch(/pillStopDate|anchorDate|daysWithoutNaturalBleed|guardrailLevel/);
   });
 });
 

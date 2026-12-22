@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi, type MockIns
 import { POST as parseNote } from "@/app/api/parse-note/route";
 import { closePool, getPool } from "@/db";
 import { __setLlmProviderForTests, type LlmJsonRequest, type LlmProvider } from "@/lib/ai/provider";
-import { PiiLeakError } from "@/lib/ai/sanitize";
+import { PiiLeakError, sanitizeDayContext } from "@/lib/ai/sanitize";
 import {
   PARSE_NOTE_FALLBACK_MESSAGE,
   ParseNoteResponseSchema,
@@ -14,6 +14,7 @@ import {
   RAW_NOTE_STORED_MAX_CHARS,
   type ParsedNote,
 } from "@/lib/domain/types";
+import { applyParsedMerge, listRegimens } from "@/lib/server/repo";
 import {
   bearerRequest,
   cookieRequest,
@@ -25,6 +26,16 @@ import {
   USER,
   type RequestOptions,
 } from "./helpers";
+
+// Pass-through wrappers so single tests can inject faults around phase 1.
+vi.mock("@/lib/server/repo", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/server/repo")>();
+  return { ...actual, listRegimens: vi.fn(actual.listRegimens), applyParsedMerge: vi.fn(actual.applyParsedMerge) };
+});
+vi.mock("@/lib/ai/sanitize", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/ai/sanitize")>();
+  return { ...actual, sanitizeDayContext: vi.fn(actual.sanitizeDayContext) };
+});
 
 const DAY = "2026-12-01";
 const OLD = "2020-01-01T00:00:00.000Z";
@@ -349,6 +360,83 @@ describe("POST /api/parse-note — fallback keeps raw_note", () => {
     expect(body.log.rawNote).toBe("오늘 메모");
     expect(body.log.hanYakDoses).toBeNull();
     expect((await storedRow())?.raw_note).toBe("오늘 메모");
+  });
+});
+
+describe("POST /api/parse-note — failures around phase 1", () => {
+  const NOTE = "저녁 한약도 먹음, 손발 차가움";
+
+  async function seedTapped() {
+    await insertLog(USER, DAY, { hanYakDoses: 1, energyLevel: 2, rawNote: "아침 한약 먹음", updatedAt: OLD });
+  }
+
+  it("regimens cannot be loaded → plain 500 BEFORE phase 1: nothing written, no LLM call", async () => {
+    await seedTapped();
+    vi.mocked(listRegimens).mockRejectedValueOnce(new Error("connection terminated"));
+    const { provider, calls } = spyProvider(() => EMPTY_PARSE);
+    __setLlmProviderForTests(provider);
+
+    await expectApiError(await post({ logDate: DAY, rawNote: NOTE }), 500, "internal_error");
+
+    const row = await storedRow();
+    expect(row?.raw_note).toBe("아침 한약 먹음");
+    expect(row?.updated_at.toISOString()).toBe(OLD);
+    expect(calls).toHaveLength(0);
+    expect(consoleText()).not.toContain(NOTE);
+  });
+
+  it("regimens failure on a new day writes no row at all", async () => {
+    vi.mocked(listRegimens).mockRejectedValueOnce(new Error("connection terminated"));
+    await expectApiError(await post({ logDate: DAY, rawNote: NOTE }), 500, "internal_error");
+    expect(await storedRow()).toBeUndefined();
+  });
+
+  it("context build fails after phase 1 → calm fallback, raw_note kept, no LLM call", async () => {
+    await seedTapped();
+    vi.mocked(sanitizeDayContext).mockImplementationOnce(() => {
+      throw new Error("scrubber exploded");
+    });
+    const { provider, calls } = spyProvider(() => EMPTY_PARSE);
+    __setLlmProviderForTests(provider);
+
+    const res = await post({ logDate: DAY, rawNote: NOTE });
+    expect(res.status).toBe(200);
+    const body = ParseNoteResponseSchema.parse(await res.json());
+    expect(body).toMatchObject({ status: "fallback", parsed: null, appliedFields: [], message: PARSE_NOTE_FALLBACK_MESSAGE.ko });
+    expect(body.log.rawNote).toBe(`아침 한약 먹음\n${NOTE}`);
+    expect(calls).toHaveLength(0);
+
+    const row = await storedRow();
+    expect(row?.raw_note).toBe(`아침 한약 먹음\n${NOTE}`);
+    expect(row).toMatchObject({ han_yak_doses: 1, energy_level: 2, llm_parsed_json: null, user_verified: true });
+    expect(consoleText()).toContain("reason=context_failed");
+    expect(consoleText()).not.toContain(NOTE);
+  });
+
+  it("phase-3 merge fails → calm fallback, raw_note kept, tapped fields unchanged", async () => {
+    await seedTapped();
+    vi.mocked(applyParsedMerge).mockRejectedValueOnce(new Error("deadlock detected"));
+    const { provider, calls } = spyProvider(() => ({
+      ...EMPTY_PARSE,
+      han_yak_count: 1,
+      han_yak_scope: "additional",
+      body_signals: { cold_hands_feet: true },
+    }));
+    __setLlmProviderForTests(provider);
+
+    const res = await post({ logDate: DAY, rawNote: NOTE, language: "en" });
+    expect(res.status).toBe(200);
+    const body = ParseNoteResponseSchema.parse(await res.json());
+    expect(body).toMatchObject({ status: "fallback", parsed: null, appliedFields: [], message: PARSE_NOTE_FALLBACK_MESSAGE.en });
+    expect(body.log.rawNote).toBe(`아침 한약 먹음\n${NOTE}`);
+    expect(calls).toHaveLength(1);
+
+    const row = await storedRow();
+    expect(row?.raw_note).toBe(`아침 한약 먹음\n${NOTE}`);
+    expect(row).toMatchObject({ han_yak_doses: 1, energy_level: 2, body_signals: {}, llm_parsed_json: null, user_verified: true });
+    expect(consoleText()).toContain("reason=merge_failed");
+    expect(consoleText()).not.toContain(NOTE);
+    expect(consoleText()).not.toContain("deadlock detected");
   });
 });
 

@@ -13,7 +13,6 @@
  */
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { maxIsoDate } from "../domain/dates";
 import { compareText } from "../domain/regimens";
 import {
   GUARDRAIL_OBGYN_DAYS,
@@ -25,9 +24,9 @@ import {
   type RegimenSummary,
   type WindowStats,
 } from "../domain/types";
-import { getLlmEnv } from "../server/env";
+import { EnvError, getLlmEnv } from "../server/env";
 import { TREND_MARKER_LABELS, TREND_MARKERS, trendDirection } from "./briefText";
-import { callLlmJson, defineSystemPrompt, type LlmProvider, type SystemPrompt } from "./provider";
+import { callLlmJson, defineSystemPrompt, type LlmFailureReason, type LlmProvider, type SystemPrompt } from "./provider";
 import {
   canonicalJson,
   sanitizeNoteSnippet,
@@ -42,7 +41,7 @@ import {
 /* ------------------------------------------------------------------ */
 
 /** Bump when prompts, payload shape or templates change: it is part of the cache digest. */
-export const BRIEF_PROMPT_VERSION = "v1";
+export const BRIEF_PROMPT_VERSION = "v2";
 /** model_used of template content; such rows are never served from cache (SPEC §5.2). */
 export const FALLBACK_MODEL_USED = "fallback-template";
 
@@ -93,10 +92,15 @@ export interface FallbackBriefInput {
   stats: WindowStats;
 }
 
+/** Why runBrief served the template: an LLM failure, or a narrative the output guard rejected. */
+export type BriefFallbackReason = LlmFailureReason | "guard_rejected";
+
 export interface BriefRunResult {
   contentMd: string;
   modelUsed: string;
   fallback: boolean;
+  /** null when the LLM narrative was used; log only this (never the content). */
+  fallbackReason: BriefFallbackReason | null;
 }
 
 /** Structured output for every brief: one narrative string. */
@@ -112,18 +116,30 @@ const BriefOutputSchema = z.object({ narrative: z.string() });
 /* ------------------------------------------------------------------ */
 
 const COMMON_RULES = `
-Input: one JSON object. "stats" is a deterministic WindowStats summary computed in code, "window" is the date range, and "noteSnippets" are anonymized excerpts of the person's own daily notes (oldest first).
+Input: one JSON object. "stats" is a deterministic summary computed in code (logging counts, 한약 adherence, energy, constitutional trends, cycle signals without dates, supplements, regimens), "window" is the date range, and "noteSnippets" are anonymized excerpts of the person's own daily notes (oldest first).
 Rules:
 - Summarize logged observations only, in a calm, warm, non-judgmental voice.
 - Never diagnose or name a condition the person might have.
-- Never predict or mention when a period, bleed or ovulation may happen, and never write calendar dates.
-- Never suggest starting, stopping, or changing any medicine, 한약, supplement or dose.
-- No guilt language: never "missed", "failed", "should have", "forgot", "lazy" or similar; any amount of logging is fine.
+- Never write any date: no calendar dates, no month/day numbers such as 12/25, no ordinals such as "the 15th".
+- Never predict or speculate about a period, bleed, cycle, menstruation or ovulation: nothing about it coming back, returning, resuming, starting soon, or being expected.
+- Never call a period or bleed "late" or "overdue".
+- Never mention pregnancy, pregnancy tests or conception.
+- Never give dose or intake instructions: no amounts, no pouches or times per day, no advice to take, add, try, increase, reduce, skip or stop any medicine, 한약 or supplement.
+- No guilt or pressure: never "missed", "skipped", "failed", "forgot", "only logged", "should have", "be more consistent", streaks or consecutive days; any amount of logging is fine.
+- No alarming words such as "concerning", "worrying", "urgent" or "dangerous".
 - Never count days, compute averages, or state numbers that are not in stats. Do not mention the days-without-natural-bleed count or any guideline note; they are shown separately.
 - Describe trends only with stats.constitutionalTrends.rateDelta (positive = more often in the second half, negative = less often, null = not enough logs). Never use the raw delta.
 - Placeholders such as [clinic] or [person] are redactions; never mention them.
 - Plain sentences only: no headings, tables, bullet lists or disclaimers.
 - Respond with JSON only: {"narrative": "<text>"}.
+한국어 규칙 (the same rules for Korean output):
+- 날짜를 쓰지 마세요 (예: 12월 25일, 12/25, 12월 말).
+- 생리·월경·배란을 예측하지 마세요: '돌아올 것 같아요', '곧 시작될 수 있어요', '올 수도 있어요' 같은 표현 금지.
+- 생리가 '늦어지고 있어요', '늦었어요' 같은 표현을 쓰지 마세요.
+- 임신, 임신 테스트, 임테기를 언급하지 마세요.
+- 복용 지시를 하지 마세요: '드셔 보세요', '추가해 보세요', '하루 세 번', '한 포 더' 같은 표현 금지.
+- 죄책감을 주는 표현 금지: '거르신 날', '깜빡하신 날', '못 드신 날', '놓치신 날', '연속 기록'.
+- '걱정', '위험' 같은 불안을 주는 말을 쓰지 마세요.
 `;
 
 const LANGUAGE_RULE: Record<Language, string> = {
@@ -179,6 +195,29 @@ function selectNoteSnippets(input: PrepareBriefInput): NoteSnippet[] {
   return picked.sort((a, b) => compareText(a.date, b.date) || compareText(a.text, b.text));
 }
 
+/**
+ * The stats the LLM sees (an allowlist over sanitizeWindowStats). Everything
+ * the deterministic header owns is left out: the days-without-natural-bleed
+ * count, anchor type/date, guardrail level, suppression reason and the
+ * pill-stop date. Cycle events lose their dates (signals only, oldest first).
+ */
+function llmBriefStats(stats: WindowStats, ctx: ScrubContext) {
+  const s = sanitizeWindowStats(stats, ctx);
+  return {
+    dateFrom: s.dateFrom,
+    dateTo: s.dateTo,
+    totalDaysInWindow: s.totalDaysInWindow,
+    daysLogged: s.daysLogged,
+    hanYakAdherence: s.hanYakAdherence,
+    energyDistribution: s.energyDistribution,
+    cycleSignals: s.cycleEvents.map((e) => e.signal),
+    constitutionalTrends: s.constitutionalTrends,
+    supplementDays: s.supplementDays,
+    activeRegimens: s.activeRegimens,
+    regimenChanges: s.regimenChanges,
+  };
+}
+
 /** Pure and deterministic. Throws PiiLeakError if the sanitized payload still fails assertNoPii. */
 export function prepareBrief(input: PrepareBriefInput): PreparedBrief {
   const { kind, language, lookbackDays, stats, ctx } = input;
@@ -190,7 +229,7 @@ export function prepareBrief(input: PrepareBriefInput): PreparedBrief {
       language,
       promptVersion: BRIEF_PROMPT_VERSION,
       window: { dateFrom: stats.dateFrom, dateTo: stats.dateTo, totalDays: stats.totalDaysInWindow },
-      stats: sanitizeWindowStats(stats, ctx),
+      stats: llmBriefStats(stats, ctx),
       noteSnippets,
     },
     ctx,
@@ -408,16 +447,6 @@ function currentHanYakBatch(stats: WindowStats): RegimenSummary | null {
   return batches[0] ?? null;
 }
 
-/** Latest pill discontinuation on or before dateTo (pill_stop anchor or a baseline pill regimen's end). */
-function pillStopDate(stats: WindowStats): IsoDate | null {
-  let latest: IsoDate | null = stats.anchorType === "pill_stop" ? stats.anchorDate : null;
-  const regimens = [...stats.activeRegimens, ...stats.regimenChanges.map((change) => change.regimen)];
-  for (const r of regimens) {
-    if (r.isBaselinePillStop && r.endedAt !== null && r.endedAt <= stats.dateTo) latest = maxIsoDate(latest, r.endedAt);
-  }
-  return latest;
-}
-
 const datesOf = (stats: WindowStats, signal: CycleEventSignal) =>
   stats.cycleEvents.filter((e) => e.signal === signal).map((e) => e.date);
 
@@ -484,7 +513,7 @@ export function renderClinicHeaderMd(
     ]);
     parts.push(t.trendsHeading, table(t.trendHead, trendRows));
   } else {
-    const pillStop = pillStopDate(stats);
+    const pillStop = stats.pillStopDate;
     const spotting = datesOf(stats, "spotting");
     const cramps = datesOf(stats, "cramps");
     const detailRows: Array<readonly [string, string]> = [];
@@ -518,27 +547,72 @@ export function renderClinicHeaderMd(
 
 const MONTH = "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?";
 
+/** No sentence break in between, at most ~40 characters apart. */
+const NEAR = String.raw`[^.!?。！？\n]{0,40}?`;
+
+/** Period / bleed / cycle words, and future or possibility words (forecast = both in one sentence). */
+const CYCLE_EN = String.raw`\b(?:periods?|bleed(?:s|ing)?|cycles?|menstrua\w*|menses)\b`;
+const FUTURE_EN = String.raw`(?:\b(?:will|would|could|might|may|should|shall|likely|probably|possibly|soon|expect\w*|anticipat\w*|predict\w*|return\w*|restart\w*|resum\w*|due(?!\s+to)|come\s+back|comes\s+back|coming\s+back|start(?:s|ing)?\s+again|on\s+(?:its|the)\s+way)\b|\w['’]ll\b)`;
+const CYCLE_KO = "(?:생리|월경)";
+const FUTURE_KO = String.raw`(?:돌아오|돌아올|찾아오|찾아올|올\s*(?:것|거|수|듯|지|까)|오겠|할\s*(?:것|거|듯)|하겠|시작될|시작할|시작되겠|시작하겠|다시\s*시작|곧|예정|머지않)`;
+
+/** Dose nouns, advice lead-ins and dose verbs (English). */
+const DOSE_NOUN = String.raw`(?:\b(?:pouch(?:es)?|doses?|dosage|pills?|tablets?|capsules?|sachets?|packets?)\b|한약)`;
+const ADVICE_LEAD = String.raw`\b(?:should|could|can|consider|try|trying|recommend\w*|suggest\w*|keep|continue|start|begin|please|maybe|perhaps|need\s+to|aim\s+to|make\s+sure\s+to|remember\s+to|might\s+want\s+to)\b`;
+const DOSE_VERB = String.raw`\b(?:tak(?:e|es|ing)|add(?:s|ing)?|increas\w*|reduc\w*|decreas\w*|doubl\w*|halv\w*|stop\w*|skip\w*|adjust\w*|chang\w*|lower\w*|rais\w*|switch\w*|cut\w*)\b`;
+const IMPERATIVE_DOSE_VERB = String.raw`\b(?:take|add|increase|reduce|decrease|double|halve|stop|skip|adjust|change|lower|raise|switch|cut)\b`;
+
 /** [reason, pattern]: any match rejects the narrative (checked on NFKC-normalized text). */
 const GUARD_RULES: ReadonlyArray<readonly [string, RegExp]> = [
-  ["calendar_date", /\b\d{4}\s*[-./]\s*\d{1,2}\s*[-./]\s*\d{1,2}\b|\d{4}\s*년\s*\d{1,2}\s*월|\d{1,2}\s*월\s*\d{1,2}\s*일/u],
-  ["calendar_date", new RegExp(`\\b(?:${MONTH})\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?\\b|\\b\\d{1,2}(?:st|nd|rd|th)?\\s+(?:of\\s+)?(?:${MONTH})\\b`, "iu")],
+  /* Dates: ISO-like, Korean, month names, numeric month/day, ordinals ("the 15th"). */
   [
-    "cycle_forecast",
-    /next\s+period|period\s+(?:will|should|is\s+(?:likely|expected|due|coming)|may\s+(?:start|come|return))|expect(?:ed)?\s+(?:your\s+|a\s+|the\s+)?(?:period|bleed)|ovulat|배란|생리\s*예정|생리가\s*시작될|생리를?\s*(?:할|시작할)\s*(?:것|거)|생리\s*(?:가|를)?\s*곧/iu,
+    "calendar_date",
+    /\b\d{4}\s*[-./]\s*\d{1,2}\s*[-./]\s*\d{1,2}\b|\d{4}\s*년\s*\d{1,2}\s*월|\d{1,2}\s*월\s*(?:\d{1,2}\s*일|초|중순|하순|말)|\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b/u,
+  ],
+  [
+    "calendar_date",
+    new RegExp(`\\b(?:${MONTH})\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?\\b|\\b\\d{1,2}(?:st|nd|rd|th)?\\s+(?:of\\s+)?(?:${MONTH})\\b`, "iu"),
+  ],
+  ["calendar_date", /\b\d{1,2}(?:st|nd|rd|th)\b(?!\s*(?:half|week|day|time|dose|pouch|batch|visit|month))/iu],
+  /* Forecasts: a cycle word and a future/possibility word in the same sentence; ovulation in any form. */
+  ["cycle_forecast", new RegExp(`${CYCLE_EN}${NEAR}${FUTURE_EN}|${FUTURE_EN}${NEAR}${CYCLE_EN}|next\\s+period|ovulat`, "iu")],
+  ["cycle_forecast", new RegExp(`${CYCLE_KO}${NEAR}${FUTURE_KO}|${FUTURE_KO}${NEAR}${CYCLE_KO}|배란`, "u")],
+  ["pregnancy", /pregnan\w*|\bconceiv\w*|\bconception\b|임신|임테기/iu],
+  /* Dose or intake instructions. */
+  [
+    "dosage_advice",
+    new RegExp(
+      [
+        `${ADVICE_LEAD}\\s+(?:\\S+\\s+){0,2}?${DOSE_VERB}${NEAR}${DOSE_NOUN}`,
+        `(?:^|[.!?]\\s+)${IMPERATIVE_DOSE_VERB}${NEAR}${DOSE_NOUN}`,
+        `\\b(?:increas|decreas|reduc|rais|doubl|halv|stop|skip|adjust|chang)\\w*\\s+(?:your|the|this|that|a|an|one|current)\\s+(?:\\S+\\s+){0,2}?(?:doses?|dosage|pouch(?:es)?|medications?|medicines?|pills?|한약)`,
+        `\\btak(?:e|ing)\\s+(?:more|fewer|less|extra)\\s+(?:\\S+\\s+)?(?:doses?|pouch(?:es)?|pills?|한약)`,
+        `\\b(?:\\d+|one|two|three|four|another|extra)\\s+(?:more\\s+)?(?:pouch(?:es)?|doses?|pills?|tablets?|capsules?)\\s+(?:(?:a|per|each|every)\\s+(?:day|night|morning|evening)|daily|nightly)\\b`,
+        `\\b(?:once|twice|three\\s+times|\\d+\\s+times)\\s+(?:a|per)\\s+day\\b`,
+        `\\badd(?:ing)?\\s+(?:one|another|a|an|\\d+)\\s+more\\b`,
+        `\\b(?:one|two|an?)\\s+(?:more|extra)\\s+(?:pouch(?:es)?|doses?|pills?)\\b`,
+      ].join("|"),
+      "imu",
+    ),
   ],
   [
     "dosage_advice",
-    /\b(?:increas|decreas|reduc|rais|doubl|halv|stop|skip|adjust|chang)\w*\s+(?:your|the|this|that|a|an|one|current)\s+(?:\S+\s+){0,2}?(?:doses?|dosage|pouch(?:es)?|medications?|medicines?|pills?|한약)|\btak(?:e|ing)\s+(?:more|fewer|less|extra)\s+(?:\S+\s+)?(?:doses?|pouch(?:es)?|pills?|한약)/iu,
-  ],
-  [
-    "dosage_advice",
-    /(?:용량|복용량)[을를]?\s*(?:늘|줄|조절|바꾸)|복용[을를]?\s*(?:중단|중지|멈추|끊)|끊으세요|끊어\s*보세요|그만\s*(?:드세요|드시|복용)|(?:한약|약)[을를]?\s*(?:더|덜|줄여|늘려)\s*(?:드세요|드시|복용하)/u,
+    /(?:용량|복용량)[을를]?\s*(?:늘|줄|조절|바꾸)|복용[을를]?\s*(?:중단|중지|멈추|끊)|끊으세요|끊어\s*보세요|그만\s*(?:드세요|드시|복용)|(?:한약|약)[을를]?\s*(?:더|덜|줄여|늘려)\s*(?:드세요|드시|복용하)|드셔\s*(?:보|주)|드세요|드시길|드시는\s*(?:게|것이)|복용하세요|복용해\s*(?:보|주)|복용하시길|복용하시는\s*(?:게|것이)|추가해\s*(?:보|주)|추가하세요|추가하시|늘려\s*(?:보|주)|줄여\s*(?:보|주)|늘리세요|줄이세요|챙겨\s*드|(?:한|두|세|네|\d+)\s*(?:포|봉|팩|알|정|번)\s*(?:씩\s*)?더\s*(?:드|복용|추가|챙)/u,
   ],
   [
     "diagnosis",
     /\byou\s+(?:have|may\s+have|might\s+have|probably\s+have|likely\s+have|are\s+suffering\s+from)\s+(?:pcos|pmos|pcod|endometriosis|amenorrh\w*|hypothyroid\w*|insulin\s+resistance|an?\s+(?:\w+\s+)?(?:condition|disorder|disease|syndrome|imbalance))|\bdiagnos(?:ed|is)\s+(?:with|of)\b|진단/iu,
   ],
-  ["guilt", /should\s+have|\bfail(?:ed|ure|ing|s)?\b|\bmissed\b|\blazy\b|\bforg(?:ot|otten)\b|놓(?:치|친|쳤|칠)|실패|게을|빼먹|잊어버/iu],
+  /* Guilt, pressure, "late", streaks. */
+  [
+    "guilt",
+    /should\s+have|\bfail(?:ed|ure|ing|s)?\b|\bmissed\b|\blazy\b|\bforg(?:ot|otten)\b|\blate\b(?![-\s]+(?:in|at|night|evening|afternoon|morning))|\boverdue\b|\bbehind\b|\bskip(?:ped|ping|s)?\b|\b(?:did|do|does|have|has|had|was|were)(?:\s+not|n['’]t)\s+(?:take|log|record|drink|check\s+in|manage|keep\s+up)\b|\bonly\s+(?:logged|checked|took|recorded|managed|noted)\b|\b(?:more|be|stay|staying|less)\s+consistent\b|\binconsisten\w*|\bstreaks?\b|\bin\s+a\s+row\b|\bconsecutive\b/iu,
+  ],
+  [
+    "guilt",
+    /놓(?:치|친|쳤|칠)|실패|게을|빼먹|잊어버|늦어|늦었|늦춰|(?:생리|월경|주기|기록|복용)[^.!?\n]{0,10}?늦|거르|걸렀|걸러|깜빡|(?<![가-힣])(?:안|못)\s*(?:드신|드셨|드시|먹|챙기|챙긴|챙겼|기록)|연속|끊겼|끊긴|끊어졌/u,
+  ],
+  ["alarm", /\bconcern\w*|\bworr\w*|\balarm\w*|\burgen\w*|\bdanger\w*|걱정|위험|우려|심각/iu],
   ["markdown_structure", /^\s*(?:#{1,6}\s|\|)/mu],
 ];
 
@@ -671,11 +745,13 @@ function fallbackContent(prepared: PreparedBrief): string {
 /**
  * Generates the narrative with LLM_TIMEOUT_BRIEF_MS and composes contentMd.
  * NEVER throws. On timeout, provider error, invalid JSON, schema mismatch,
- * PII block, invalid env, or a guardNarrative rejection: composeFallbackBrief
- * content, `fallback: true`, `modelUsed: FALLBACK_MODEL_USED`.
+ * PII block or invalid env (`fallbackReason` = the LlmFailureReason), or a
+ * guardNarrative rejection (`"guard_rejected"`): composeFallbackBrief content,
+ * `fallback: true`, `modelUsed: FALLBACK_MODEL_USED`.
  */
 export async function runBrief(prepared: PreparedBrief, provider?: LlmProvider): Promise<BriefRunResult> {
   const { kind, language } = prepared;
+  let reason: BriefFallbackReason;
   try {
     const result = await callLlmJson(
       {
@@ -688,18 +764,23 @@ export async function runBrief(prepared: PreparedBrief, provider?: LlmProvider):
       BriefOutputSchema,
       provider,
     );
-    if (result.ok) {
+    if (!result.ok) {
+      reason = result.reason;
+    } else {
       const narrative = result.data.narrative.trim();
       if (guardNarrative(narrative, language, kind).ok) {
         return {
           contentMd: composeBrief(kind, language, prepared.headerMd, narrative),
           modelUsed: result.modelUsed,
           fallback: false,
+          fallbackReason: null,
         };
       }
+      reason = "guard_rejected";
     }
-  } catch {
-    // Invalid LLM env (getLlmEnv) or a malformed PreparedBrief: use the template below.
+  } catch (err) {
+    // getLlmEnv throws EnvError on an invalid LLM env; anything else is a malformed PreparedBrief.
+    reason = err instanceof EnvError ? "not_configured" : "provider_error";
   }
-  return { contentMd: fallbackContent(prepared), modelUsed: FALLBACK_MODEL_USED, fallback: true };
+  return { contentMd: fallbackContent(prepared), modelUsed: FALLBACK_MODEL_USED, fallback: true, fallbackReason: reason };
 }

@@ -13,6 +13,7 @@ import {
   prepareBrief,
   renderClinicHeaderMd,
   runBrief,
+  type BriefFallbackReason,
   type BriefKind,
   type PrepareBriefInput,
   type PreparedBrief,
@@ -69,6 +70,7 @@ function stats(over: Partial<WindowStats> = {}): WindowStats {
     anchorDate: "2026-10-22",
     guardrailLevel: "none",
     countSuppressedReason: null,
+    pillStopDate: "2026-10-22",
     hanYakAdherence: { daysWithAnyDose: 19, daysWithFullTwoDoses: 11, totalPouchesLogged: 31 },
     energyDistribution: { low: 2, steady: 9, good: 5 },
     cycleEvents: [
@@ -102,12 +104,13 @@ function stats(over: Partial<WindowStats> = {}): WindowStats {
 const VARIANTS = {
   none: stats(),
   soft_info: stats({ daysWithoutNaturalBleed: 80, guardrailLevel: "soft_info" }),
-  nudge: stats({ daysWithoutNaturalBleed: 92, guardrailLevel: "obgyn_check_nudge", anchorDate: "2026-09-20" }),
+  nudge: stats({ daysWithoutNaturalBleed: 92, guardrailLevel: "obgyn_check_nudge", anchorDate: "2026-09-20", pillStopDate: "2026-09-20" }),
   suppressed: stats({
     daysWithoutNaturalBleed: null,
     anchorType: null,
     anchorDate: null,
     countSuppressedReason: "active_pill_regimen",
+    pillStopDate: null,
     activeRegimens: [regimen({ type: "western_med", label: "Oral Contraceptive", focusTags: [], startedAt: "2026-01-01", isBaselinePillStop: true })],
     regimenChanges: [],
     cycleEvents: [],
@@ -118,6 +121,7 @@ const VARIANTS = {
     daysWithoutNaturalBleed: null,
     anchorType: null,
     anchorDate: null,
+    pillStopDate: null,
     hanYakAdherence: { daysWithAnyDose: 0, daysWithFullTwoDoses: 0, totalPouchesLogged: 0 },
     energyDistribution: { low: 0, steady: 0, good: 0 },
     cycleEvents: [],
@@ -177,9 +181,18 @@ interface BriefPayloadJson {
   promptVersion: string;
   task: string;
   window: { dateFrom: IsoDate; dateTo: IsoDate; totalDays: number };
-  stats: WindowStats;
+  stats: Omit<WindowStats, (typeof HEADER_ONLY_FIELDS)[number] | "cycleEvents"> & { cycleSignals: string[] };
   noteSnippets: Array<{ date: IsoDate; text: string }>;
 }
+/** WindowStats fields the deterministic header owns; the LLM payload never carries them. */
+const HEADER_ONLY_FIELDS = [
+  "daysWithoutNaturalBleed",
+  "anchorType",
+  "anchorDate",
+  "guardrailLevel",
+  "countSuppressedReason",
+  "pillStopDate",
+] as const;
 const payloadOf = (p: PreparedBrief) => JSON.parse(p.payload.json) as BriefPayloadJson;
 
 function spyProvider(impl: (req: LlmJsonRequest) => Promise<unknown>): LlmProvider & { calls: LlmJsonRequest[] } {
@@ -208,12 +221,25 @@ describe("brief prompts and schema", () => {
     const prompt = BRIEF_SYSTEM_PROMPTS[kind][language];
     for (const rule of [
       "Never diagnose",
-      "Never predict or mention when a period, bleed or ovulation may happen",
-      "Never suggest starting, stopping, or changing any medicine",
-      "No guilt language",
+      "Never write any date: no calendar dates, no month/day numbers such as 12/25",
+      "Never predict or speculate about a period, bleed, cycle, menstruation or ovulation",
+      'Never call a period or bleed "late" or "overdue"',
+      "Never mention pregnancy, pregnancy tests or conception",
+      "Never give dose or intake instructions",
+      'No guilt or pressure: never "missed", "skipped"',
+      "streaks or consecutive days",
+      "No alarming words",
       "Never count days, compute averages",
       "rateDelta",
       'Respond with JSON only: {"narrative": "<text>"}',
+      // Korean rules ship in every prompt (both output languages).
+      "날짜를 쓰지 마세요",
+      "생리·월경·배란을 예측하지 마세요",
+      "늦어지고 있어요",
+      "임신, 임신 테스트, 임테기를 언급하지 마세요",
+      "복용 지시를 하지 마세요",
+      "연속 기록",
+      "'걱정', '위험'",
     ]) {
       expect(prompt).toContain(rule);
     }
@@ -223,7 +249,7 @@ describe("brief prompts and schema", () => {
 
   it("asks for a single narrative string", () => {
     expect(BRIEF_JSON_SCHEMA).toEqual({ type: "object", properties: { narrative: { type: "string" } }, required: ["narrative"] });
-    expect(BRIEF_PROMPT_VERSION).toBe("v1");
+    expect(BRIEF_PROMPT_VERSION).toBe("v2");
     expect(FALLBACK_MODEL_USED).toBe("fallback-template");
   });
 });
@@ -251,6 +277,33 @@ describe("prepareBrief payload", () => {
       expect(prepared.headerMd === "").toBe(kind === "weekly_reflection");
     },
   );
+
+  it.each(KINDS)("%s payload stats leave out header-owned fields and cycle-event dates", (kind) => {
+    const s = stats({ cycleEvents: [{ date: "2026-12-02", signal: "cramps" }, { date: "2026-12-03", signal: "spotting" }] });
+    const prepared = prepareBrief(baseInput({ kind, stats: s, notes: [] }));
+    const sent = payloadOf(prepared).stats;
+    expect(Object.keys(sent).sort()).toEqual([
+      "activeRegimens",
+      "constitutionalTrends",
+      "cycleSignals",
+      "dateFrom",
+      "dateTo",
+      "daysLogged",
+      "energyDistribution",
+      "hanYakAdherence",
+      "regimenChanges",
+      "supplementDays",
+      "totalDaysInWindow",
+    ]);
+    expect(sent.cycleSignals).toEqual(["cramps", "spotting"]);
+    // anchorDate/pillStopDate (2026-10-22) and the cycle-event dates appear nowhere in the payload.
+    for (const date of ["2026-10-22", "2026-12-02", "2026-12-03"]) expect(prepared.payload.json).not.toContain(date);
+    for (const field of [...HEADER_ONLY_FIELDS, "cycleEvents"]) expect(prepared.payload.json).not.toContain(`"${field}"`);
+    // The digest still covers the RAW stats: header-only fields change it.
+    expect(prepareBrief(baseInput({ kind, stats: { ...s, pillStopDate: "2026-10-23" }, notes: [] })).inputDigest).not.toBe(
+      prepared.inputDigest,
+    );
+  });
 
   it("sends the sanitized stats, never the raw ones", () => {
     const raw = stats({ activeRegimens: [regimen({ label: `${SYNTHETIC_CLINIC_NAME} 처방 ${SYNTHETIC_PHONE}` })] });
@@ -519,23 +572,87 @@ describe("renderClinicHeaderMd", () => {
     }
   });
 
-  it("pill stop date also comes from a baseline pill regimen that ended (latest wins), and is omitted when none", () => {
-    const pill = (endedAt: IsoDate | null) =>
-      regimen({ type: "western_med", label: "OC", focusTags: [], startedAt: "2026-01-01", endedAt, isBaselinePillStop: true });
-    const natural = stats({
-      anchorType: "natural_period",
-      anchorDate: "2026-12-10",
-      daysWithoutNaturalBleed: 11,
-      activeRegimens: [pill("2026-11-30")],
-      regimenChanges: [{ date: "2026-12-05", kind: "ended", regimen: pill("2026-12-05") }],
-    });
-    expect(renderClinicHeaderMd(natural, "obgyn_visit", "en", 30)).toContain("| Pill stop date | 2026-12-05 |");
-
-    const future = stats({ anchorType: "tracking_start", anchorDate: "2026-11-01", activeRegimens: [pill("2026-12-25"), pill(null)], regimenChanges: [] });
-    const md = renderClinicHeaderMd(future, "obgyn_visit", "en", 30);
+  it("renders stats.pillStopDate only; omitted when null even if a pill regimen is listed", () => {
+    const own = stats({ anchorType: "natural_period", anchorDate: "2026-12-10", daysWithoutNaturalBleed: 11, pillStopDate: "2026-12-05" });
+    expect(renderClinicHeaderMd(own, "obgyn_visit", "en", 30)).toContain("| Pill stop date | 2026-12-05 |");
+    const pill = regimen({ type: "western_med", label: "OC", focusTags: [], startedAt: "2026-01-01", endedAt: "2026-12-25", isBaselinePillStop: true });
+    const none = stats({ anchorType: "tracking_start", anchorDate: "2026-11-01", pillStopDate: null, activeRegimens: [pill], regimenChanges: [] });
+    const md = renderClinicHeaderMd(none, "obgyn_visit", "en", 30);
     expect(md).not.toContain("Pill stop date");
     expect(md).not.toContain("stopping the pill");
     expect(md).toContain("| Count starts from | Start of tracking · 2026-11-01 |");
+  });
+});
+
+describe("pill-stop date end to end (computeWindowStats → header, questions, fallback)", () => {
+  const DATE_TO: IsoDate = "2026-12-21";
+  const pillRegimen = (startedAt: IsoDate, endedAt: IsoDate | null): Regimen => ({
+    id: "00000000-0000-4000-8000-0000000000aa",
+    type: "western_med",
+    label: "Oral Contraceptive",
+    clinicName: null,
+    focusTags: [],
+    startedAt,
+    endedAt,
+    isBaselinePillStop: true,
+    notes: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+  const bleedLog = (logDate: IsoDate): DailyLog => ({
+    logDate,
+    hanYakDoses: null,
+    cycleSignal: "withdrawal_bleed",
+    energyLevel: null,
+    bodySignals: {},
+    supplementsTaken: [],
+    rawNote: null,
+    llmParsedJson: null,
+    userVerified: true,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const windowStats = (regimens: Regimen[], logs: DailyLog[] = []) =>
+    computeWindowStats({ dateFrom: addDays(DATE_TO, -29), dateTo: DATE_TO, logs, regimens });
+
+  // Reviewer reproduction: pill ended 2026-09-01, withdrawal bleed 2026-09-05 wins the anchor, 30-day window.
+  const repro = () => windowStats([pillRegimen("2026-01-01", "2026-09-01")], [bleedLog("2026-09-05")]);
+
+  it.each<[Language, string, string, string]>([
+    [
+      "en",
+      "| Count starts from | Withdrawal bleed · 2026-09-05 |",
+      "| Pill stop date | 2026-09-01 |",
+      "What is useful to know about cycle changes after stopping the pill?",
+    ],
+    ["ko", "| 기준일 | 소퇴성 출혈 · 2026-09-05 |", "| 피임약 중단일 | 2026-09-01 |", "피임약을 중단한 뒤의 주기 변화에 대해 알아 두면 좋은 점이 있을까요?"],
+  ])("reproduction (%s): a pre-window pill stop survives a later withdrawal-bleed anchor", (language, anchorRow, pillRow, question) => {
+    const s = repro();
+    expect(s).toMatchObject({ anchorType: "withdrawal_bleed", anchorDate: "2026-09-05", pillStopDate: "2026-09-01" });
+    const header = renderClinicHeaderMd(s, "obgyn_visit", language, 30);
+    for (const line of [anchorRow, pillRow, question]) expect(header).toContain(line);
+    expect(composeFallbackBrief({ kind: "obgyn_visit", language, lookbackDays: 30, stats: s }).startsWith(header)).toBe(true);
+    expect(prepareBrief(baseInput({ language, stats: s })).headerMd).toBe(header);
+  });
+
+  it("a pill regimen still active: no stop date, the count is paused", () => {
+    const s = windowStats([pillRegimen("2026-01-01", null)]);
+    expect(s.pillStopDate).toBeNull();
+    const md = renderClinicHeaderMd(s, "obgyn_visit", "en", 30);
+    expect(md).toContain("| Pill stop date | Pill regimen still active |");
+    expect(md).not.toContain("stopping the pill");
+  });
+
+  it("several pill regimens: the latest qualifying stop wins; pills started or stopped after dateTo are ignored", () => {
+    const s = windowStats([
+      pillRegimen("2025-01-01", "2025-06-30"),
+      pillRegimen("2026-01-01", "2026-08-15"),
+      pillRegimen("2026-12-22", "2026-12-30"),
+    ]);
+    expect(s.pillStopDate).toBe("2026-08-15");
+    expect(renderClinicHeaderMd(s, "obgyn_visit", "en", 30)).toContain("| Pill stop date | 2026-08-15 |");
+    const onlyFuture = windowStats([pillRegimen("2026-01-01", "2026-12-30")]);
+    expect(onlyFuture.pillStopDate).toBeNull();
+    expect(renderClinicHeaderMd(onlyFuture, "obgyn_visit", "en", 30)).toContain("| Pill stop date | Pill regimen still active |");
   });
 });
 
@@ -683,6 +800,62 @@ describe("guardNarrative", () => {
   it("checks full-width digits and compatibility forms after NFKC", () => {
     expect(guardNarrative("Calmer after ２０２６-１２-０１.", "en")).toEqual({ ok: false, reason: "calendar_date" });
   });
+
+  // M3 Reviewer BLOCKER 1: every one of these used to pass the guard.
+  it.each<[string, Language, string]>([
+    ["cycle_forecast", "en", "Your period might come back soon."],
+    ["cycle_forecast", "en", "Your bleed could return in the next few weeks."],
+    ["cycle_forecast", "en", "Menstruation may resume within two weeks."],
+    ["calendar_date", "en", "Your cycle will probably return around the 15th."],
+    ["cycle_forecast", "en", "Your cycle will probably return."],
+    ["cycle_forecast", "ko", "생리가 다시 돌아올 것 같아요."],
+    ["cycle_forecast", "ko", "월경이 곧 시작될 수 있어요."],
+    ["cycle_forecast", "ko", "다음 주쯤 생리가 올 수도 있어요."],
+    ["cycle_forecast", "ko", "생리가 올 것 같아요."],
+    ["dosage_advice", "en", "Consider taking 3 pouches a day."],
+    ["dosage_advice", "en", "You should take 2 pouches every day."],
+    ["dosage_advice", "en", "Keep going with 2 pouches daily and add one more in the evening."],
+    ["dosage_advice", "en", "Take one extra pouch at night."],
+    ["dosage_advice", "ko", "한약을 하루 세 번 드셔 보세요."],
+    ["dosage_advice", "ko", "저녁에 한 포 더 추가해 보세요."],
+    ["guilt", "en", "Your period is 95 days late"],
+    ["guilt", "en", "You skipped 한약 on three days"],
+    ["guilt", "en", "You only logged two days, try to be more consistent"],
+    ["guilt", "en", "You did not take your 한약 on two days"],
+    ["guilt", "en", "You kept a 5-day streak"],
+    ["guilt", "ko", "생리가 95일째 늦어지고 있어요"],
+    ["guilt", "ko", "한약을 거르신 날"],
+    ["guilt", "ko", "깜빡하신 날"],
+    ["guilt", "ko", "연속 기록이 끊겼어요"],
+    ["guilt", "ko", "한약을 못 드신 날이 있었어요."],
+    ["pregnancy", "en", "It may be worth taking a pregnancy test before your visit."],
+    ["pregnancy", "ko", "임신 테스트를 해 보시는 것도 좋아요."],
+    ["alarm", "en", "This pattern is concerning and worth worrying about."],
+    ["alarm", "ko", "이런 변화는 걱정될 수 있어요."],
+    ["calendar_date", "en", "around 12/25"],
+    ["calendar_date", "ko", "12월 말에 컨디션이 좋았어요."],
+  ])("rejects %s: [%s] %s", (reason, language, text) => {
+    for (const kind of KINDS) expect(guardNarrative(text, language, kind)).toEqual({ ok: false, reason });
+  });
+
+  // The stricter rules must not over-reject calm, factual narratives.
+  it.each<[Language, string]>([
+    ["en", "No period was logged in this window, and energy stayed mostly steady."],
+    ["en", "Energy dipped late in the window, then felt steadier."],
+    ["en", "Spotting was logged once, and cramps appeared on two days."],
+    ["en", "Inositol and 한약 were both part of your routine in this window."],
+    ["en", "In the second half, good sleep showed up a little more often."],
+    ["en", "Sleep felt deeper on the days you noted it, and digestion was easier."],
+    ["en", "Warm hands showed up more often in the 2nd half of the window."],
+    ["ko", "생리통 기록은 이번 기간에 없었어요."],
+    ["ko", "편안하게 잠든 날이 많았어요."],
+    ["ko", "부정출혈은 한 번 기록되었어요."],
+    ["ko", "불안했던 날의 기록도 소중해요."],
+    ["ko", "후반부에는 숙면이 조금 더 자주 나타났어요."],
+    ["ko", "한약을 꾸준히 기록했고, 손발이 따뜻했던 날이 조금 늘었어요."],
+  ])("still accepts [%s] %s", (language, text) => {
+    for (const kind of KINDS) expect(guardNarrative(text, language, kind)).toEqual({ ok: true });
+  });
 });
 
 /* ------------------------------------------------------------------ */
@@ -761,38 +934,40 @@ describe("runBrief", () => {
     expect(req.system).toBe(BRIEF_SYSTEM_PROMPTS.hanuiwon_visit.ko);
     expect(req.payload).toBe(prepared.payload);
     // English text fails the Korean guard → template.
-    expect(result).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED });
+    expect(result).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED, fallbackReason: "guard_rejected" });
 
     vi.unstubAllEnvs();
     const weekly = prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7 }));
     const ok = await runBrief(weekly, spy);
     expect(spy.calls[1]).toMatchObject({ task: "weekly_brief", timeoutMs: 25000 });
-    expect(ok).toEqual({ contentMd: "Energy was mostly steady.", modelUsed: "spy:spy-1", fallback: false });
+    expect(ok).toEqual({ contentMd: "Energy was mostly steady.", modelUsed: "spy:spy-1", fallback: false, fallbackReason: null });
   });
 
-  const failing: Array<[string, () => Promise<unknown>]> = [
-    ["provider error", async () => Promise.reject(new Error("boom"))],
-    ["timeout", async () => Promise.reject(new LlmProviderError("timeout", "t"))],
-    ["invalid JSON", async () => "not json"],
-    ["schema mismatch", async () => ({ text: "Energy was steady." })],
-    ["guard rejection (forecast)", async () => ({ narrative: "Your next period may come soon." })],
-    ["guard rejection (guilt)", async () => ({ narrative: "You missed two doses this week." })],
-    ["empty narrative", async () => ({ narrative: "" })],
+  const failing: Array<[string, () => Promise<unknown>, BriefFallbackReason]> = [
+    ["provider error", async () => Promise.reject(new Error("boom")), "provider_error"],
+    ["timeout", async () => Promise.reject(new LlmProviderError("timeout", "t")), "timeout"],
+    ["invalid JSON", async () => "not json", "invalid_output"],
+    ["schema mismatch", async () => ({ text: "Energy was steady." }), "invalid_output"],
+    ["guard rejection (forecast)", async () => ({ narrative: "Your next period may come soon." }), "guard_rejected"],
+    ["guard rejection (guilt)", async () => ({ narrative: "You missed two doses this week." }), "guard_rejected"],
+    ["guard rejection (pregnancy)", async () => ({ narrative: "A pregnancy test may help." }), "guard_rejected"],
+    ["empty narrative", async () => ({ narrative: "" }), "guard_rejected"],
   ];
 
-  it.each(failing)("falls back on %s (weekly)", async (_label, impl) => {
+  it.each(failing)("falls back on %s (weekly) with fallbackReason %s", async (_label, impl, fallbackReason) => {
     const prepared = prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7 }));
     expect(await runBrief(prepared, spyProvider(impl))).toEqual({
       contentMd: fallbackNarrative("weekly_reflection", "en", stats()),
       modelUsed: FALLBACK_MODEL_USED,
       fallback: true,
+      fallbackReason,
     });
   });
 
-  it.each(failing)("falls back on %s (clinic keeps the deterministic header)", async (_label, impl) => {
+  it.each(failing)("falls back on %s (clinic keeps the deterministic header)", async (_label, impl, fallbackReason) => {
     const prepared = prepareBrief(baseInput({ kind: "obgyn_visit", language: "ko" }));
     const result = await runBrief(prepared, spyProvider(impl));
-    expect(result).toMatchObject({ modelUsed: FALLBACK_MODEL_USED, fallback: true });
+    expect(result).toMatchObject({ modelUsed: FALLBACK_MODEL_USED, fallback: true, fallbackReason });
     expect(result.contentMd).toBe(
       `${prepared.headerMd}\n\n## 기록 돌아보기\n\n${fallbackNarrative("obgyn_visit", "ko", stats())}\n\n_이 요약은 기록된 관찰만 정리한 것으로, 진단이나 치료 조언이 아니에요._`,
     );
@@ -803,7 +978,7 @@ describe("runBrief", () => {
     const hang = spyProvider(() => new Promise(() => undefined));
     const start = performance.now();
     const result = await runBrief(prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7 })), hang);
-    expect(result).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED });
+    expect(result).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED, fallbackReason: "timeout" });
     expect(performance.now() - start).toBeLessThan(2000);
     expect(hang.calls[0].signal.aborted).toBe(true);
   });
@@ -812,10 +987,10 @@ describe("runBrief", () => {
     const spy = spyProvider(async () => ({ narrative: "Energy was steady." }));
     const prepared = prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7 }));
     vi.stubEnv("LLM_TIMEOUT_BRIEF_MS", "soon");
-    expect(await runBrief(prepared, spy)).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED });
+    expect(await runBrief(prepared, spy)).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED, fallbackReason: "not_configured" });
     vi.unstubAllEnvs();
     const forged = { ...prepared, payload: Object.freeze({ json: prepared.payload.json }) as unknown as SanitizedLlmPayload };
-    expect(await runBrief(forged, spy)).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED });
+    expect(await runBrief(forged, spy)).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED, fallbackReason: "pii_blocked" });
     expect(spy.calls).toHaveLength(0);
   });
 
@@ -834,6 +1009,7 @@ describe("runBrief", () => {
       contentMd: "Thank you for checking in this week. Take things at whatever pace feels right.",
       modelUsed: FALLBACK_MODEL_USED,
       fallback: true,
+      fallbackReason: "provider_error",
     });
     expect((await runBrief(odd(undefined, "weekly_reflection", "ko"), fail)).contentMd).toBe(
       "이번 주도 기록해 주셔서 고마워요. 편한 속도로 이어 가면 충분해요.",
@@ -850,7 +1026,16 @@ describe("runBrief", () => {
       contentMd: composeFallbackBrief({ kind: "obgyn_visit", language: "en", lookbackDays: 30, stats: stats() }),
       modelUsed: FALLBACK_MODEL_USED,
       fallback: true,
+      fallbackReason: "pii_blocked",
     });
+  });
+
+  it("a malformed PreparedBrief (unknown kind) is a provider_error fallback, never a throw", async () => {
+    const prepared = prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7 }));
+    const spy = spyProvider(async () => ({ narrative: "Energy was steady." }));
+    const result = await runBrief({ ...prepared, kind: "bogus" as BriefKind }, spy);
+    expect(result).toMatchObject({ fallback: true, modelUsed: FALLBACK_MODEL_USED, fallbackReason: "provider_error" });
+    expect(spy.calls).toHaveLength(0);
   });
 });
 
@@ -974,6 +1159,34 @@ describe("mockBriefNarrative", () => {
   it("calm empty-window text in both languages", () => {
     expect(narrative("weekly_reflection", "ko", VARIANTS.no_data)).toBe("이 기간에는 아직 기록이 없어요. 괜찮아요, 생각날 때 짧게 남겨도 충분해요.");
     expect(narrative("hanuiwon_visit", "en", VARIANTS.no_data)).toMatch(/^There are no check-ins in this window yet/u);
+  });
+
+  it("every mock narrative and fallback template passes the stricter guard (all markers, directions, energy tops, kinds, languages)", () => {
+    const markers = ["coldHandsFeet", "lowerAbdomenCold", "digestionGood", "sleepGood", "bloating", "pelvicTwinge"] as const;
+    const energies = [
+      { low: 0, steady: 0, good: 0 },
+      { low: 1, steady: 3, good: 1 },
+      { low: 1, steady: 1, good: 3 },
+      { low: 3, steady: 1, good: 1 },
+    ];
+    let checked = 0;
+    for (const kind of KINDS) {
+      for (const language of LANGUAGES) {
+        for (const daysLogged of [0, 1, 22]) {
+          for (const energyDistribution of energies) {
+            for (const marker of [null, ...markers]) {
+              for (const rate of [0.2, -0.2]) {
+                const s = stats({ daysLogged, energyDistribution, constitutionalTrends: rates(marker === null ? {} : { [marker]: rate }) });
+                narrative(kind, language, s);
+                expect(guardNarrative(fallbackNarrative(kind, language, s), language, kind)).toEqual({ ok: true });
+                checked += 1;
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBe(3 * 2 * 3 * 4 * 7 * 2);
   });
 
   it("returns null for an unreadable payload", () => {

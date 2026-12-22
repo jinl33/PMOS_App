@@ -12,6 +12,7 @@ import {
   sanitizeDayContext,
   sanitizeNote,
   sanitizeNoteSnippet,
+  sanitizeNoteTail,
   sanitizeWindowStats,
   scrubText,
   SNIPPET_ELLIPSIS,
@@ -843,6 +844,7 @@ const STATS: WindowStats = deepFreeze({
   anchorDate: "2026-10-02",
   guardrailLevel: "none",
   countSuppressedReason: null,
+  pillStopDate: "2026-10-02",
   hanYakAdherence: { daysWithAnyDose: 18, daysWithFullTwoDoses: 9, totalPouchesLogged: 28 },
   energyDistribution: { low: 4, steady: 10, good: 5 },
   cycleEvents: [
@@ -1044,6 +1046,23 @@ describe("sanitizeDayContext", () => {
       priorNote: null,
     });
     expect(sanitizeDayContext({ ...sparse, rawNote: " \n\t " }, NO_CTX)?.priorNote).toBeNull();
+  });
+
+  it("keeps the NEWEST part of a long stored note (appends), with a leading ellipsis", () => {
+    const oldest = `아침 한약 먹음 ${"오전 기록 ".repeat(200)}`;
+    const middle = `점심 ${SYNTHETIC_CLINIC_NAME} 다녀옴 ${"오후 기록 ".repeat(200)}`;
+    const newest = `저녁 한약도 먹음, 원장님 ${SYNTHETIC_PHONE} 연락 주심`;
+    const rawNote = [oldest, middle, newest].join("\n");
+    expect(rawNote.length).toBeGreaterThan(RAW_NOTE_MAX_CHARS);
+    const prior = sanitizeDayContext({ ...LOG, rawNote }, STATS_CTX)?.priorNote ?? "";
+    expect(prior.length).toBeLessThanOrEqual(RAW_NOTE_MAX_CHARS);
+    expect(prior.startsWith(SNIPPET_ELLIPSIS)).toBe(true);
+    expect(prior.endsWith("저녁 한약도 먹음, 원장님 [phone] 연락 주심")).toBe(true);
+    expect(prior).toContain("[clinic] 다녀옴");
+    expect(prior).not.toContain("아침 한약 먹음");
+    expect(findPii(prior, STATS_CTX)).toEqual([]);
+    // A note that fits is passed through like sanitizeNote.
+    expect(sanitizeDayContext({ ...LOG, rawNote: newest }, STATS_CTX)?.priorNote).toBe(sanitizeNote(newest, STATS_CTX));
   });
 });
 
@@ -1489,5 +1508,42 @@ describe("sanitizeNoteSnippet", () => {
 
   it.each([0, -1, 2.5, Number.NaN])("rejects maxChars %s", (max) => {
     expect(() => sanitizeNoteSnippet("note", NO_CTX, max)).toThrow(RangeError);
+  });
+});
+
+describe("sanitizeNoteTail", () => {
+  it("returns sanitizeNote unchanged when it fits", () => {
+    const raw = `  ${SYNTHETIC_CLINIC_NAME} 다녀옴,\n 저녁 한약도 먹음 `;
+    expect(sanitizeNoteTail(raw, CLINIC_CTX, 280)).toBe(sanitizeNote(raw, CLINIC_CTX));
+    expect(sanitizeNoteTail("abc", NO_CTX, 3)).toBe("abc");
+  });
+
+  it.each<[label: string, raw: string, max: number, expected: string, ctx?: ScrubContext]>([
+    ["starts on a word boundary that is already there", "aaa bbb ccc ddd eee", 12, "…ccc ddd eee"],
+    ["moves to the next word start (whole words)", "aaa bbb ccc ddd eee", 11, "…ddd eee"],
+    ["hard-cuts when the next space would waste over half the budget", `${"b".repeat(30)} a`, 10, "…bbbbbbb a"],
+    ["never starts on the low half of a surrogate pair", "😀".repeat(10), 6, "…😀😀"],
+    ["never starts inside a placeholder", `다라마${SYNTHETIC_CLINIC_NAME}가나다`, 8, "…가나다", CLINIC_CTX],
+    ["keeps a whole placeholder after the cut", `가나다라마바사아자차${SYNTHETIC_CLINIC_NAME}가나`, 12, "…차[clinic]가나", CLINIC_CTX],
+    ["drops a placeholder before the cut", `${SYNTHETIC_CLINIC_NAME}가나다라마바사아자차`, 6, "…바사아자차", CLINIC_CTX],
+    ["re-scrubs a suffix that forms a new PII shape", "x 1234567890123456789", 14, "…[id]"],
+    ["shrinks again when the re-scrub grows the text", "zzzzzzzzXAl", 3, "…l", { personNames: ["Al"] }],
+    ["degrades to the ellipsis alone", "ab.krill", 1, SNIPPET_ELLIPSIS],
+  ])("%s", (_label, raw, max, expected, ctx = NO_CTX) => {
+    const out = sanitizeNoteTail(raw, ctx, max);
+    expect(out).toBe(expected);
+    expect(out.length).toBeLessThanOrEqual(max);
+    expect(findPii(out, ctx)).toEqual([]);
+  });
+
+  it("scrubs the whole note before cutting, so a split trigger cannot leak a name", () => {
+    // The cut lands between "Dr." and "Kim"; scrubbing first keeps "Kim" redacted.
+    const out = sanitizeNoteTail("memo Dr. Kim said hi", NO_CTX, 18);
+    expect(out).toBe("…[person] said hi");
+    expect(out).not.toContain("Kim");
+  });
+
+  it.each([0, -1, 2.5, Number.NaN])("rejects maxChars %s", (max) => {
+    expect(() => sanitizeNoteTail("note", NO_CTX, max)).toThrow(RangeError);
   });
 });

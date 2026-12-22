@@ -323,6 +323,14 @@ export const WindowStatsSchema = z.object({
   guardrailLevel: GuardrailLevelSchema,
   /** Same as AmenorrheaState.countSuppressedReason, evaluated as of dateTo. */
   countSuppressedReason: CountSuppressedReasonSchema.nullable(),
+  /**
+   * Exact pill discontinuation date (SPEC §5.3): the latest ended_at of an
+   * is_baseline_pill_stop regimen with started_at <= dateTo and ended_at <= dateTo,
+   * even when it precedes dateFrom or another anchor wins. null when none exists
+   * (or the only pill regimen is still active as of dateTo). The default keeps
+   * computed_stats rows stored before this field parseable.
+   */
+  pillStopDate: IsoDateSchema.nullable().default(null),
   hanYakAdherence: z.object({
     /** days with han_yak_doses >= 1 */
     daysWithAnyDose: z.int().min(0),

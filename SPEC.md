@@ -264,7 +264,7 @@ View Specialization:
 
 hanuiwon_visit (한의원 / Korean Medicine View): Focus on active 한약 batch start date and adherence, trajectory of 수족냉증 (cold extremities), 아랫배 냉감 (lower-abdomen coldness), digestion, sleep depth, bloating, fatigue, and any early pelvic/spotting cues. Designed for a 3-minute consultation to tune the next herbal batch.
 
-obgyn_visit (OB/GYN View): Focus on exact pill discontinuation date (if logged), continuous days of amenorrhea, any spotting/cramping dates, energy/metabolic notes, concurrent supplements or herbal regimens (high-level labels only), and clear questions to ask the doctor (e.g., endometrial thickness check if >= 90 days).
+obgyn_visit (OB/GYN View): Focus on exact pill discontinuation date (if logged; WindowStats.pillStopDate = latest ended_at of an is_baseline_pill_stop regimen <= dateTo, shown even when it precedes the window or another anchor wins), continuous days of amenorrhea, any spotting/cramping dates, energy/metabolic notes, concurrent supplements or herbal regimens (high-level labels only), and clear questions to ask the doctor (e.g., endometrial thickness check if >= 90 days).
 
 6. REST API Surface
 All /api/* routes (except /api/auth/login and /api/health) require a valid signed session cookie and resolve userId via getCurrentUserId(). proxy.ts (Next.js 16 name for middleware) performs a first check, and every route handler re-checks auth itself (defense in depth; never rely on proxy alone).
@@ -527,5 +527,7 @@ Commit discipline: Keep changes cleanly separated by Milestone (1 through 4) and
 - M3 (owner-approved): AbortController timeouts in lib/ai/provider.ts (12 s parse-note, 25 s briefs); every failure path keeps raw_note and falls back calmly.
 - M3: /api/parse-note persists raw_note before calling the LLM and merges parsed fields in a second transaction on the freshly re-read row.
 - M3: stored raw_note cap 16000 chars (per-submission cap stays 2000); an over-cap append returns 400 before any write.
+- M3 Reviewer: WindowStats gains pillStopDate (deterministic, domain-computed) so the OB/GYN header always shows a logged pill discontinuation date.
+- M3 Reviewer: the brief narrative guard is a broad deny-list (period/bleed/cycle near future or possibility words, dosage instructions near counts, guilt/late/streak/skip wording, pregnancy, alarm words, numeric calendar dates); any hit uses the template. Cache reuse also requires the stored model_used to equal the active provider's model label.
 - M3: PII-blocked brief fallbacks use the same composed layout as other fallbacks (clinic header, reflection heading, template narrative, disclaimer).
 - M3: lib/ai/sanitize.ts exports branded SanitizedText / SanitizedLlmPayload; lib/ai/provider.ts accepts only these, so raw strings cannot reach a provider.

@@ -6,8 +6,9 @@
  * 3. prepareBrief (pure). A PiiLeakError serves composeFallbackBrief (the same
  *    deterministic content as runBrief's fallback) without any provider call.
  * 4. Cache: reuse only when forceRegenerate is not set, the input digest and the
- *    canonical WindowStats match, model_used is not the fallback template, and
- *    no log in the window changed after the cached row's created_at.
+ *    canonical WindowStats match, model_used equals the current provider's
+ *    label (never the fallback template; nothing is reused when no provider
+ *    resolves), and no log in the window changed after the cached row's created_at.
  * 5. Otherwise runBrief (never throws) and store the result. Fallback rows are
  *    stored with model_used = FALLBACK_MODEL_USED and are never served from cache.
  * Logs carry reasons and PII categories only, never note text.
@@ -20,10 +21,11 @@ import {
   type BriefKind,
   type PreparedBrief,
 } from "@/lib/ai/generateBrief";
+import { getLlmProvider, modelLabel } from "@/lib/ai/provider";
 import { buildScrubContext, canonicalJson, PiiLeakError } from "@/lib/ai/sanitize";
 import { addDays } from "@/lib/domain/dates";
 import { computeWindowStats } from "@/lib/domain/stats";
-import type { BriefResponse, IsoDate, Language } from "@/lib/domain/types";
+import { WindowStatsSchema, type BriefResponse, type IsoDate, type Language } from "@/lib/domain/types";
 import { findReusableBrief, insertBrief, loadBriefInputs } from "@/lib/server/repo";
 
 export interface ServeBriefInput {
@@ -35,6 +37,18 @@ export interface ServeBriefInput {
   forceRegenerate: boolean;
   /** Log prefix, e.g. "briefs/weekly". */
   context: string;
+}
+
+/**
+ * Label of the provider that would generate right now (`name:model`), or null
+ * when none resolves (invalid LLM env): then no cached row is reused.
+ */
+function currentModelLabel(): string | null {
+  try {
+    return modelLabel(getLlmProvider());
+  } catch {
+    return null;
+  }
 }
 
 export async function serveBrief(input: ServeBriefInput): Promise<BriefResponse> {
@@ -54,7 +68,6 @@ export async function serveBrief(input: ServeBriefInput): Promise<BriefResponse>
     prepared = prepareBrief({ kind, language, lookbackDays, stats, notes, ctx });
   } catch (err) {
     if (!(err instanceof PiiLeakError)) throw err;
-    console.warn(`[${context}] brief payload blocked (categories: ${err.categories.join(", ")}); serving template`);
     const brief = await insertBrief(userId, {
       ...key,
       computedStats: stats,
@@ -64,21 +77,27 @@ export async function serveBrief(input: ServeBriefInput): Promise<BriefResponse>
       inputDigest: null,
       createdAt: snapshotAt,
     });
+    console.warn(
+      `[${context}] brief fallback stored: reason=pii_blocked (categories: ${err.categories.join(", ")})`,
+    );
     return { brief, cached: false };
   }
 
-  if (!input.forceRegenerate) {
-    const cached = await findReusableBrief(userId, key, prepared.inputDigest, FALLBACK_MODEL_USED);
+  const modelUsed = currentModelLabel();
+  if (!input.forceRegenerate && modelUsed !== null) {
+    const cached = await findReusableBrief(userId, key, {
+      inputDigest: prepared.inputDigest,
+      modelUsed,
+      fallbackModelUsed: FALLBACK_MODEL_USED,
+    });
     // The digest already covers the stats; the canonical comparison guards against digest-scheme drift.
-    if (cached && canonicalJson(cached.computedStats) === canonicalJson(stats)) {
+    // Both sides go through WindowStatsSchema (the stored DTO already did), so schema defaults compare equal.
+    if (cached && canonicalJson(cached.computedStats) === canonicalJson(WindowStatsSchema.parse(stats))) {
       return { brief: cached, cached: true };
     }
   }
 
   const result = await runBrief(prepared);
-  if (result.fallback) {
-    console.warn(`[${context}] LLM narrative unavailable; serving template (model ${result.modelUsed})`);
-  }
   const brief = await insertBrief(userId, {
     ...key,
     computedStats: stats,
@@ -87,5 +106,9 @@ export async function serveBrief(input: ServeBriefInput): Promise<BriefResponse>
     inputDigest: prepared.inputDigest,
     createdAt: snapshotAt,
   });
+  if (result.fallback) {
+    // The reason only: never the narrative, notes or payload.
+    console.warn(`[${context}] brief fallback stored: reason=${result.fallbackReason ?? "unknown"}`);
+  }
   return { brief, cached: false };
 }

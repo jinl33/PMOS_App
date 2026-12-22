@@ -65,7 +65,7 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - Every `daily_logs` write sets `updated_at = now()` explicitly (brief cache depends on it; there is no trigger).
 - Cookie-authenticated mutations (POST/PUT/PATCH/DELETE) must also pass a same-origin check (`Origin`, or `Referer` only when Origin is absent; compared to APP_ORIGIN or the request host; else 403 `forbidden`) as CSRF defense beyond SameSite=Lax. Bearer requests on the 3 allowlisted routes are exempt. Set APP_ORIGIN behind any proxy that rewrites Host.
 - Unknown `/api/*` paths return ApiError JSON 404 (catch-all route, M3).
-- Apple Shortcuts must send "Request Body: JSON" (`Content-Type: application/json`); form bodies get 415. Document this in the M3 Shortcut setup notes.
+- Apple Shortcuts must send "Request Body: JSON" (`Content-Type: application/json`); form bodies get 415. Setup notes: `docs/apple-shortcuts.md`.
 - Brief cache comparison (M3): compare canonical JSON (sorted keys, after a JSON round-trip) of fresh vs stored WindowStats; the rounding helper normalizes `-0` to `0`.
 
 ## LLM rules
@@ -79,9 +79,10 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - Prompt payload keys must not use forbidden names (`notes`, `id`, `userId`, `clinicName`, …); use e.g. `noteSnippets`.
 - Keep epoch/numeric timestamps and long numeric ids out of prompt payloads: `findPii` treats 10–13-digit numbers as phone/RRN and `assertNoPii` would throw on clean data.
 - Clinic briefs (M3): when `countSuppressedReason === "active_pill_regimen"`, the deterministic summary table states the pill regimen is active (no count yet) — never "Day null", "N/A", or a blank cell.
+- Sanitize backlog (M3 reviewer NIT, non-blocking): `toSanitizedLlmPayload(value: unknown)` only proves `assertNoPii` passed; consider requiring `SanitizedText` for free-text string leaves when a new caller is added.
 - Sanitize backlog (M2 reviewer NITs, non-blocking): glued representative numbers (`1588-1234,1577-1234`), rare brackets (`{02}`, `<02>`, `(1588)1234`), over-redacted `원장이라서/이세요/이었다/이니까`, and pin the remaining residuals (`MS Jones`, `DR Smith`, `dr 김`, `1.1588-1234`) in the trade-off test list.
 - `assertNoPii` runs on the exact payload right before every provider call. A `PiiLeakError` is handled like an LLM failure: still persist `raw_note`, return the calm fallback, log only the categories.
-- `/api/parse-note` sends a sanitized "today so far" summary from the stored row (at minimum `han_yak_doses` and the prior `raw_note`). `han_yak_doses` from the LLM is the updated DAILY TOTAL. The mock provider must honor this, so a contract test proves stored 1 + "저녁 한약도 먹음" → 2.
+- `/api/parse-note` sends a sanitized "today so far" summary from the stored row (at minimum `han_yak_doses` and the prior `raw_note`). The LLM returns `han_yak_count` + `han_yak_scope` (Option A); TypeScript resolves the stored total. The mock provider must honor this, so a contract test proves stored 1 + "저녁 한약도 먹음" → 2.
 
 ## UI rules
 - Every user-facing string lives in `lib/i18n/strings.ts` (ko + en).

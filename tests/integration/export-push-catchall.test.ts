@@ -5,7 +5,7 @@ import { POST as subscribe } from "@/app/api/push/subscribe/route";
 import { closePool, getPool } from "@/db";
 import { buildScenario } from "@/db/scenarios";
 import { computeWindowStats } from "@/lib/domain/stats";
-import { ExportResponseSchema, OkResponseSchema } from "@/lib/domain/types";
+import { ExportResponseSchema, OkResponseSchema, WindowStatsSchema } from "@/lib/domain/types";
 import { todayInTimeZone } from "@/lib/server/clock";
 import { listAllLogs, listRegimens } from "@/lib/server/repo";
 import {
@@ -75,7 +75,8 @@ describe("GET /api/export", () => {
     expect(starts).toEqual([...starts].sort());
     expect(body.briefs).toHaveLength(1);
     expect(body.briefs[0]).toMatchObject({ briefType: "weekly_reflection", language: "en", dateFrom: "2026-11-24" });
-    expect(body.briefs[0].computedStats).toEqual(stats);
+    // The DTO is WindowStatsSchema output (schema defaults applied), exactly.
+    expect(body.briefs[0].computedStats).toEqual(WindowStatsSchema.parse(stats));
   });
 
   it("returns empty arrays for a user with no data", async () => {

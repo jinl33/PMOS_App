@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { closePool, getPool } from "@/db";
 import { buildScenario } from "@/db/scenarios";
 import { computeWindowStats } from "@/lib/domain/stats";
-import { BriefSchema, DailyLogSchema, RegimenSchema, type ParsedNote } from "@/lib/domain/types";
+import { BriefSchema, DailyLogSchema, RegimenSchema, WindowStatsSchema, type ParsedNote } from "@/lib/domain/types";
 import {
   exportAll,
   getLog,
@@ -63,7 +63,8 @@ describe("mappers: every DTO passes its zod schema", () => {
     expect(briefs).toHaveLength(1);
     expect(BriefSchema.safeParse(briefs[0]).success).toBe(true);
     expect(briefs[0]).not.toHaveProperty("inputDigest");
-    expect(briefs[0].computedStats).toEqual(stats);
+    // The DTO is WindowStatsSchema output (schema defaults applied), exactly.
+    expect(briefs[0].computedStats).toEqual(WindowStatsSchema.parse(stats));
   });
 
   it("nullable regimen columns coalesce: focus_tags NULL → [], is_baseline_pill_stop NULL → false", async () => {

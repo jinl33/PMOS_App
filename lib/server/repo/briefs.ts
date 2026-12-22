@@ -51,18 +51,23 @@ export interface BriefCacheKey {
   dateTo: IsoDate;
 }
 
+export interface BriefCacheMatch {
+  /** Fresh sha256 digest from prepareBrief; NULL stored digests never match. */
+  inputDigest: string;
+  /** modelLabel of the provider that would generate now; only its own rows are reused. */
+  modelUsed: string;
+  /** model_used of template rows (FALLBACK_MODEL_USED); never reused. */
+  fallbackModelUsed: string;
+}
+
 /**
  * Newest cached brief for the key that SPEC §5.2 allows to be reused:
- * input_digest equals `inputDigest` (NULL digests never match), model_used is
- * not `fallbackModelUsed`, and no daily_logs row in [dateFrom, dateTo] has
+ * input_digest equals `match.inputDigest`, model_used equals the current
+ * provider's label (a provider or model switch regenerates) and is not the
+ * fallback template, and no daily_logs row in [dateFrom, dateTo] has
  * updated_at later than the brief's created_at. forceRegenerate is the caller's job.
  */
-export async function findReusableBrief(
-  userId: string,
-  key: BriefCacheKey,
-  inputDigest: string,
-  fallbackModelUsed: string,
-): Promise<Brief | null> {
+export async function findReusableBrief(userId: string, key: BriefCacheKey, match: BriefCacheMatch): Promise<Brief | null> {
   const db = getDb();
   const newerLogEdit = db
     .select({ one: sql`1` })
@@ -85,8 +90,9 @@ export async function findReusableBrief(
         eq(generatedBriefs.language, key.language),
         eq(generatedBriefs.dateFrom, key.dateFrom),
         eq(generatedBriefs.dateTo, key.dateTo),
-        eq(generatedBriefs.inputDigest, inputDigest),
-        ne(generatedBriefs.modelUsed, fallbackModelUsed),
+        eq(generatedBriefs.inputDigest, match.inputDigest),
+        eq(generatedBriefs.modelUsed, match.modelUsed),
+        ne(generatedBriefs.modelUsed, match.fallbackModelUsed),
         notExists(newerLogEdit),
       ),
     )

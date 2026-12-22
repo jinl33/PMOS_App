@@ -968,6 +968,54 @@ export function sanitizeNoteSnippet(rawNote: string, ctx: ScrubContext, maxChars
   }
 }
 
+/**
+ * Start index for a tail of at most `limit` units: `length − limit` when that
+ * is already a word start; else just after the next space when the tail keeps
+ * at least half of the budget (whole words); otherwise `length − limit` itself,
+ * moved forward so it never starts on the low half of a surrogate pair or
+ * inside a placeholder.
+ */
+function tailCut(text: string, limit: number): number {
+  const from = text.length - limit;
+  if (text[from - 1] === " ") return from;
+  const space = text.indexOf(" ", from);
+  if (space !== -1 && space + 1 <= from + limit / 2) return space + 1;
+  let start = from;
+  const first = text.charCodeAt(start);
+  if (first >= 0xdc00 && first <= 0xdfff) start += 1;
+  for (const m of text.matchAll(PLACEHOLDER_SPAN_RE)) {
+    if (m.index < start && m.index + m[0].length > start) start = m.index + m[0].length;
+  }
+  return start;
+}
+
+function sanitizeNoteTailCompiled(rawNote: string, c: CompiledContext, maxChars: number): string {
+  // Scrub the whole note first, so a cut can never hide a trigger ("Dr." | "Kim").
+  const full = collapseWhitespace(scrubCompiled(collapseWhitespace(normalizeText(rawNote)), c));
+  if (full.length <= maxChars) return full;
+  let limit = maxChars - SNIPPET_ELLIPSIS.length;
+  for (;;) {
+    const start = tailCut(full, limit);
+    const out = collapseWhitespace(scrubCompiled(SNIPPET_ELLIPSIS + full.slice(start).trimStart(), c));
+    if (out.length <= maxChars) return out;
+    limit = full.length - start - 1;
+  }
+}
+
+/**
+ * The NEWEST part of a note: the whole note is scrubbed first; if it is
+ * longer than `maxChars`, the tail is kept from a safe boundary with a leading
+ * "…" and scrubbed again (a cut can form a new PII shape, and a re-scrub can
+ * grow the text, so the cut shrinks until it fits). Deterministic; the result
+ * is at most `maxChars` units and passes findPii.
+ */
+export function sanitizeNoteTail(rawNote: string, ctx: ScrubContext, maxChars: number): SanitizedText {
+  if (!Number.isInteger(maxChars) || maxChars < 1) {
+    throw new RangeError("sanitizeNoteTail: maxChars must be a positive integer");
+  }
+  return asSanitized(sanitizeNoteTailCompiled(rawNote, compileContext(ctx), maxChars));
+}
+
 /** Deep copy with object keys in code-point order. Null-prototype objects keep a "__proto__" key as data. */
 function sortKeys(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortKeys);
@@ -1075,6 +1123,7 @@ export function sanitizeWindowStats(stats: WindowStats, ctx: ScrubContext): Wind
     anchorDate: stats.anchorDate,
     guardrailLevel: stats.guardrailLevel,
     countSuppressedReason: stats.countSuppressedReason,
+    pillStopDate: stats.pillStopDate,
     hanYakAdherence: {
       daysWithAnyDose: stats.hanYakAdherence.daysWithAnyDose,
       daysWithFullTwoDoses: stats.hanYakAdherence.daysWithFullTwoDoses,
@@ -1146,7 +1195,8 @@ export function sanitizeDayContext(log: DailyLog | null, ctx: ScrubContext): Llm
     energyLevel: log.energyLevel,
     bodySignals: sanitizeBodySignals(log.bodySignals, c),
     supplementsTaken: log.supplementsTaken.map((s) => asSanitized(scrubCompiled(s, c))),
-    priorNote: asSanitized(sanitizeNoteCompiled(log.rawNote ?? "", c)) || null,
+    // The stored note grows by appends: keep its newest part (SPEC §5.1 "today so far").
+    priorNote: asSanitized(sanitizeNoteTailCompiled(log.rawNote ?? "", c, RAW_NOTE_MAX_CHARS)) || null,
   };
 }
 
