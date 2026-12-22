@@ -1,9 +1,16 @@
 import type { Metadata, Viewport } from "next";
+import ServiceWorkerRegistrar from "@/components/ServiceWorkerRegistrar";
+import { strings } from "@/lib/i18n/strings";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "PMOS Tracker",
-  description: "Calm, cycle-agnostic daily tracker",
+  title: strings.en.appName,
+  description: strings.en.pwaDescription,
+  icons: {
+    icon: [{ url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" }],
+    apple: [{ url: "/icons/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+  },
+  appleWebApp: { capable: true, title: "PMOS", statusBarStyle: "default" },
 };
 
 export const viewport: Viewport = {
@@ -21,7 +28,10 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="ko" className="h-full antialiased">
-      <body className="min-h-full bg-alabaster text-charcoal">{children}</body>
+      <body className="min-h-full bg-alabaster text-charcoal">
+        {children}
+        <ServiceWorkerRegistrar />
+      </body>
     </html>
   );
 }

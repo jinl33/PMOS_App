@@ -14,6 +14,7 @@ import {
 import { apiJson, isUnauthorized, useLoginRedirect } from "./apiClient";
 import BottomSheet from "./BottomSheet";
 import ChoiceGroup from "./ChoiceGroup";
+import Switch from "./Switch";
 import { formatIsoDate } from "./format";
 import { useLocale, useStrings } from "./LocaleProvider";
 
@@ -188,20 +189,7 @@ function RegimenForm({
             </p>
             <p className="text-xs text-stone">{s.pillHint}</p>
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={isPill}
-            aria-labelledby={`${ids}-pill`}
-            onClick={() => setIsPill((value) => !value)}
-            className="inline-flex min-h-12 min-w-14 shrink-0 items-center justify-center"
-          >
-            <span className={`relative h-7 w-12 rounded-full transition-colors ${isPill ? "bg-sage" : "bg-card-border"}`}>
-              <span
-                className={`absolute top-1 size-5 rounded-full bg-white shadow transition-transform ${isPill ? "translate-x-6" : "translate-x-1"}`}
-              />
-            </span>
-          </button>
+          <Switch checked={isPill} labelledBy={`${ids}-pill`} onToggle={() => setIsPill((value) => !value)} />
         </div>
       ) : null}
 

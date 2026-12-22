@@ -1,10 +1,10 @@
 import { Suspense } from "react";
+import SettingsView from "@/components/settings/SettingsView";
 import { PageSkeleton } from "@/components/Skeleton";
 import { requirePageUserAtRequest } from "@/app/_lib/pageAuth";
 import { pagePath, type SearchParamsRecord } from "../../_lib/nextPath";
-import SettingsView from "./SettingsView";
 
-/** Settings — language now; regimens, export and push arrive in M4 screen 5. */
+/** Settings — regimens, display language, JSON export, optional reminder (SPEC §7). */
 export default function SettingsPage({ searchParams }: PageProps<"/settings">) {
   return (
     <Suspense fallback={<PageSkeleton />}>

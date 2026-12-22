@@ -27,3 +27,10 @@ export function formatTimestamp(iso: string, locale: Locale): string {
     minute: "2-digit",
   }).format(new Date(iso));
 }
+
+/** Formats an hour of the day (0–23), e.g. "오후 9시" / "9 PM". */
+export function formatHour(hour: number, locale: Locale): string {
+  return new Intl.DateTimeFormat(INTL_LOCALE[locale], { hour: "numeric", timeZone: "UTC" }).format(
+    new Date(Date.UTC(2000, 0, 1, hour)),
+  );
+}
