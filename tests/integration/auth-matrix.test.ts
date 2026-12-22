@@ -1,13 +1,16 @@
 /**
- * Auth / CSRF / bearer matrix across every wave-1 route, plus user isolation.
+ * Auth / CSRF / bearer matrix across every /api route (waves 1 and 2), plus user isolation.
  */
 import type { NextRequest } from "next/server";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET as catchAll } from "@/app/api/[...slug]/route";
+import { POST as clinicBrief } from "@/app/api/briefs/clinic/route";
+import { POST as weeklyBrief } from "@/app/api/briefs/weekly/route";
 import { GET as exportRoute } from "@/app/api/export/route";
 import { GET as logsRange } from "@/app/api/logs/route";
 import { PUT as putLog } from "@/app/api/logs/[date]/route";
 import { POST as quick } from "@/app/api/logs/quick/route";
+import { POST as parseNote } from "@/app/api/parse-note/route";
 import { POST as subscribe } from "@/app/api/push/subscribe/route";
 import { GET as listRegimens, POST as createRegimen } from "@/app/api/regimens/route";
 import { PATCH as patchRegimen } from "@/app/api/regimens/[id]/route";
@@ -26,6 +29,7 @@ import {
   resetDb,
   rowCount,
   stubIntegrationEnv,
+  USER,
   type RequestOptions,
 } from "./helpers";
 
@@ -93,6 +97,30 @@ const ROUTES: RouteCase[] = [
     call: (r) => subscribe(r),
     bearerAllowed: false,
   },
+  {
+    name: "POST /api/parse-note",
+    path: "/api/parse-note",
+    method: "POST",
+    json: { logDate: "2026-12-01", rawNote: "아침 한약만 먹음" },
+    call: (r) => parseNote(r),
+    bearerAllowed: true,
+  },
+  {
+    name: "POST /api/briefs/weekly",
+    path: "/api/briefs/weekly",
+    method: "POST",
+    json: { dateTo: "2026-12-01", language: "en" },
+    call: (r) => weeklyBrief(r),
+    bearerAllowed: false,
+  },
+  {
+    name: "POST /api/briefs/clinic",
+    path: "/api/briefs/clinic",
+    method: "POST",
+    json: { briefType: "obgyn_visit", lookbackDays: 30, language: "en", dateTo: "2026-12-01" },
+    call: (r) => clinicBrief(r),
+    bearerAllowed: false,
+  },
   { name: "GET /api/<unknown>", path: "/api/nope", method: "GET", call: (r) => catchAll(r), bearerAllowed: false },
 ];
 
@@ -150,7 +178,9 @@ describe("Shortcut bearer allowlist", () => {
 describe("CSRF same-origin check on cookie writes", () => {
   it.each(WRITES.map((r) => [r.name, r] as const))("%s: no Origin/Referer → 403, nothing written", async (_name, route) => {
     await expectApiError(await send(route, cookieRequest, { origin: null }), 403, "forbidden");
-    expect(await rowCount("daily_logs", (process.env.DEFAULT_USER_ID ?? "").toLowerCase())).toBe(0);
+    for (const table of ["daily_logs", "regimens", "generated_briefs", "push_subscriptions"] as const) {
+      expect(await rowCount(table, USER), table).toBe(0);
+    }
   });
 
   it.each(WRITES.map((r) => [r.name, r] as const))("%s: cross-site Origin → 403", async (_name, route) => {
@@ -199,6 +229,21 @@ describe("user isolation", () => {
       ["logs", await logsRange(await cookieRequest("/api/logs?from=2026-11-01&to=2026-12-01"))],
       ["regimens", await listRegimens(await cookieRequest("/api/regimens"))],
       ["export", await exportRoute(await cookieRequest("/api/export"))],
+      [
+        "weekly brief",
+        await weeklyBrief(
+          await cookieRequest("/api/briefs/weekly", { method: "POST", json: { dateTo: "2026-12-01", language: "en" } }),
+        ),
+      ],
+      [
+        "clinic brief",
+        await clinicBrief(
+          await cookieRequest("/api/briefs/clinic", {
+            method: "POST",
+            json: { briefType: "obgyn_visit", lookbackDays: 30, language: "en", dateTo: "2026-12-01" },
+          }),
+        ),
+      ],
     ];
     for (const [name, res] of reads) {
       expect(res.status, name).toBe(200);
@@ -211,6 +256,17 @@ describe("user isolation", () => {
     // The other user's active pill regimen must not suppress this user's count.
     const body = await (await today(await cookieRequest("/api/today?date=2026-12-01"))).json();
     expect(body.amenorrheaState.countSuppressedReason).toBeNull();
+
+    // Briefs are stored for this user only; the other user's rows are untouched.
+    expect(await rowCount("generated_briefs", OTHER_USER)).toBe(0);
+    expect(await rowCount("generated_briefs", USER)).toBe(2);
+
+    // A parse-note for the same date (bearer) lands in this user's own row only.
+    const parsed = await parseNote(
+      bearerRequest("/api/parse-note", { method: "POST", json: { logDate: "2026-12-01", rawNote: "피곤함" } }),
+    );
+    expect(parsed.status).toBe(200);
+    expect(await parsed.text()).not.toContain(marker);
 
     // Writes for the same date land in this user's own row only.
     const put = await putLog(

@@ -2,18 +2,21 @@
  * daily_logs repository. Every query is scoped by `userId`; every write sets
  * updated_at = now() explicitly (the brief cache depends on it; no trigger).
  *
- * Wave 2 adds appendRawNote / applyParsedMerge here (POST /api/parse-note).
+ * POST /api/parse-note uses appendRawNote (phase 1) and applyParsedMerge
+ * (phase 3); the LLM call between them runs outside any transaction (SPEC §5.1).
  */
 import { and, asc, eq, gte, lte, sql } from "drizzle-orm";
 import type { PgInsertValue, PgUpdateSetSource } from "drizzle-orm/pg-core";
 import { getDb, withTransaction, type Db, type DbTransaction } from "@/db";
 import { dailyLogs, type NewDailyLogRow } from "@/db/schema";
+import { mergeParsedNote } from "@/lib/domain/noteMerge";
 import {
   HAN_YAK_MAX_DOSES,
   type BodySignals,
   type DailyLog,
   type DailyLogPatch,
   type IsoDate,
+  type ParsedNote,
 } from "@/lib/domain/types";
 import { toDailyLogDto } from "./mappers";
 
@@ -36,8 +39,12 @@ export async function listLogsInRange(userId: string, from: IsoDate, to: IsoDate
 }
 
 /** Every log with log_date <= date, ascending (anchor resolution and WindowStats). */
-export async function listLogsUpTo(userId: string, date: IsoDate): Promise<DailyLog[]> {
-  const rows = await getDb()
+export async function listLogsUpTo(
+  userId: string,
+  date: IsoDate,
+  db: Db | DbTransaction = getDb(),
+): Promise<DailyLog[]> {
+  const rows = await db
     .select()
     .from(dailyLogs)
     .where(and(eq(dailyLogs.userId, userId), lte(dailyLogs.logDate, date)))
@@ -138,5 +145,83 @@ export async function incrementHanYak(userId: string, date: IsoDate): Promise<In
     const current = await tx.select().from(dailyLogs).where(logKey(userId, date)).limit(1);
     if (!current[0]) throw new Error("incrementHanYak: capped row vanished inside its own transaction");
     return { log: toDailyLogDto(current[0]), capped: true };
+  });
+}
+
+export interface AppendRawNoteResult {
+  /** The row as it was BEFORE this note (null when the day had no row): the LLM "today so far" source. */
+  previous: DailyLog | null;
+  /** The row after the note was appended (committed). */
+  log: DailyLog;
+}
+
+/**
+ * Phase 1 of POST /api/parse-note (SPEC §5.1): in one transaction, lock and
+ * read the day's row, then upsert it with `note` appended to raw_note
+ * (joined with "\n"; a NULL or blank stored note is replaced) and
+ * updated_at = now(). Committed before any LLM call, so the note is never lost.
+ * `note` must already be trimmed and non-empty (ParseNoteRequestSchema).
+ */
+export async function appendRawNote(userId: string, date: IsoDate, note: string): Promise<AppendRawNoteResult> {
+  return withTransaction(async (tx) => {
+    const before = await tx.select().from(dailyLogs).where(logKey(userId, date)).for("update").limit(1);
+    const rows = await tx
+      .insert(dailyLogs)
+      .values({ userId, logDate: date, rawNote: note })
+      .onConflictDoUpdate({
+        target: [dailyLogs.userId, dailyLogs.logDate],
+        set: {
+          rawNote: sql`CASE WHEN NULLIF(btrim(${dailyLogs.rawNote}), '') IS NULL THEN ${note}::text
+            ELSE ${dailyLogs.rawNote} || chr(10) || ${note}::text END`,
+          updatedAt: sql`now()`,
+        },
+      })
+      .returning();
+    return { previous: before[0] ? toDailyLogDto(before[0]) : null, log: toDailyLogDto(rows[0]) };
+  });
+}
+
+export interface ApplyParsedMergeResult {
+  log: DailyLog;
+  /** NoteMergeResult.appliedFields: what the extraction changed on the fresh row. */
+  appliedFields: string[];
+}
+
+/**
+ * Phase 3 of POST /api/parse-note (SPEC §5.1): in a second transaction,
+ * re-read the day's row FOR UPDATE, merge the validated extraction onto that
+ * fresh row (mergeParsedNote: 한약 via resolveHanYakDoses against the fresh
+ * stored value), and write the merged fields with llm_parsed_json = parsed,
+ * user_verified = false and updated_at = now(). raw_note is left untouched.
+ * The row normally exists (phase 1 committed it); the upsert only guards the
+ * impossible case where it vanished.
+ */
+export async function applyParsedMerge(
+  userId: string,
+  date: IsoDate,
+  parsed: ParsedNote,
+): Promise<ApplyParsedMergeResult> {
+  return withTransaction(async (tx) => {
+    const current = await tx.select().from(dailyLogs).where(logKey(userId, date)).for("update").limit(1);
+    const fresh = current[0] ? toDailyLogDto(current[0]) : null;
+    const merged = mergeParsedNote(fresh, parsed);
+    const fields = {
+      hanYakDoses: merged.hanYakDoses,
+      cycleSignal: merged.cycleSignal,
+      energyLevel: merged.energyLevel,
+      bodySignals: merged.bodySignals,
+      supplementsTaken: merged.supplementsTaken,
+      llmParsedJson: parsed,
+      userVerified: false,
+    } satisfies Partial<NewDailyLogRow>;
+    const rows = await tx
+      .insert(dailyLogs)
+      .values({ ...fields, userId, logDate: date })
+      .onConflictDoUpdate({
+        target: [dailyLogs.userId, dailyLogs.logDate],
+        set: { ...fields, updatedAt: sql`now()` },
+      })
+      .returning();
+    return { log: toDailyLogDto(rows[0]), appliedFields: merged.appliedFields };
   });
 }

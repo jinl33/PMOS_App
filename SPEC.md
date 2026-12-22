@@ -178,6 +178,8 @@ Input: { logDate: "YYYY-MM-DD", rawNote: string, existingLog?: PartialDailyLog }
 
 Persistence order (never lose input): (1) in one transaction, upsert the day's row and append rawNote to raw_note, set updated_at; (2) call the LLM outside any transaction, with the "today so far" context built from the row as it was BEFORE step 1; (3) on success, in a second transaction re-read the row FOR UPDATE and merge the parsed fields onto that fresh row (han_yak via resolveHanYakDoses against the fresh stored value), set llm_parsed_json, user_verified = false, updated_at. On any LLM failure step 3 is skipped and the response is status 'fallback' with the calm message.
 
+Note length: each submitted rawNote is at most 2000 characters (RAW_NOTE_MAX_CHARS). The stored day note may grow by appends up to 16000 characters (RAW_NOTE_STORED_MAX_CHARS, also the PUT /api/logs/:date rawNote cap). An append that would exceed 16000 is rejected with 400 validation before any write, so nothing is half-saved and the client still holds the text.
+
 Behavior: Calls Gemini Structured Outputs (responseMimeType: "application/json", temperature: 0.1) using the strict schema below. Merges non-null extracted fields onto the day's daily_logs row without wiping manually tapped fields unless explicitly overridden, saves raw extraction to llm_parsed_json, sets user_verified = false, and returns the merged log so the UI can show lightweight confirmation chips.
 
 Same-day context: before calling the LLM, the server builds a sanitized summary of the day's current state from the stored daily_logs row (source of truth; the client's existingLog is only a hint, and Shortcut bearer calls send none). At minimum it includes the current han_yak_doses and the existing raw_note (scrubbed by sanitize.ts), plus cycle_signal, energy_level, body_signals and supplements_taken when present. The context only helps the LLM classify the note; it never asks the LLM to do arithmetic.
@@ -524,4 +526,6 @@ Commit discipline: Keep changes cleanly separated by Milestone (1 through 4) and
 - M3 (owner-approved): brief cache validity uses an input digest over fresh WindowStats + sanitized note snippets (+ prompt version), plus the daily_logs.updated_at check; migration 002 adds generated_briefs.input_digest.
 - M3 (owner-approved): AbortController timeouts in lib/ai/provider.ts (12 s parse-note, 25 s briefs); every failure path keeps raw_note and falls back calmly.
 - M3: /api/parse-note persists raw_note before calling the LLM and merges parsed fields in a second transaction on the freshly re-read row.
+- M3: stored raw_note cap 16000 chars (per-submission cap stays 2000); an over-cap append returns 400 before any write.
+- M3: PII-blocked brief fallbacks use the same composed layout as other fallbacks (clinic header, reflection heading, template narrative, disclaimer).
 - M3: lib/ai/sanitize.ts exports branded SanitizedText / SanitizedLlmPayload; lib/ai/provider.ts accepts only these, so raw strings cannot reach a provider.

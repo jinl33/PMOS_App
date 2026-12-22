@@ -99,6 +99,12 @@ export const MAX_RANGE_DAYS = 366;
 export const LOOKBACK_DAYS_OPTIONS = [30, 60, 90] as const;
 export const WEEKLY_WINDOW_DAYS = 7;
 export const RAW_NOTE_MAX_CHARS = 2000;
+/**
+ * Max length of the STORED day note (PUT /api/logs/:date rawNote). /api/parse-note
+ * appends submissions (each <= RAW_NOTE_MAX_CHARS) with "\n"; an append that would
+ * exceed this cap is rejected with 400 validation before any write.
+ */
+export const RAW_NOTE_STORED_MAX_CHARS = 16000;
 export const SUPPLEMENT_TAG_MAX_CHARS = 40;
 export const SUPPLEMENTS_MAX_PER_DAY = 20;
 
@@ -458,7 +464,7 @@ export const DailyLogPatchFieldsSchema = z.strictObject({
   energyLevel: EnergyLevelSchema.nullable().optional(),
   bodySignals: BodySignalsPatchSchema.optional(),
   supplementsTaken: z.array(SupplementTagSchema).max(SUPPLEMENTS_MAX_PER_DAY).optional(),
-  rawNote: z.string().max(RAW_NOTE_MAX_CHARS).nullable().optional(),
+  rawNote: z.string().max(RAW_NOTE_STORED_MAX_CHARS).nullable().optional(),
   userVerified: z.boolean().optional(),
 });
 
@@ -512,6 +518,8 @@ export type QuickActionResponse = z.infer<typeof QuickActionResponseSchema>;
  * - Non-null extracted fields overwrite; null/absent extracted fields keep the stored value.
  * - supplements_taken is unioned with stored supplements (case-insensitive dedupe).
  * - rawNote is appended to any stored raw_note with "\n".
+ *   If stored + "\n" + rawNote would exceed RAW_NOTE_STORED_MAX_CHARS, respond
+ *   400 validation and write nothing (the client still holds the text).
  * - Same-day context: the prompt includes a sanitize.ts-scrubbed "today so far"
  *   summary built from the stored row (at minimum hanYakDoses and the prior
  *   raw_note) as classification context only.
