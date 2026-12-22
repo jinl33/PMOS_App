@@ -9,17 +9,18 @@
  * to anything (TypeScript's resolveHanYakDoses does the arithmetic), so stored
  * 1 + "저녁 한약도 먹음" → { count 1, additional } → merged 2.
  *
- * weekly_brief / clinic_brief: `{ narrative }`, a calm 3-sentence template
- * built from the payload's (sanitized) stats that passes guardNarrative with
- * the payload's allowance: it states only daysLogged / totalDaysInWindow and
- * never mentions cycle topics, dates or intake advice.
+ * weekly_brief / clinic_brief: a structured selection (SPEC §5.2, v5), never
+ * text: up to three observations derived deterministically from the payload
+ * (the first moved marker, the calm-tie energy leaning, a snippet theme, the
+ * first supplement name; the order depends on the brief kind) that pass
+ * generateBrief's cross-check, plus a closing. TypeScript renders the text.
  *
  * Unknown tasks or malformed payloads yield `{}`, which fails schema
  * validation (invalid_output), as a confused real model would.
  */
 import { z } from "zod";
-import type { Language, ParsedNote } from "../domain/types";
-import { TREND_MARKER_PHRASES, TREND_MARKERS, trendDirection } from "./briefText";
+import type { ParsedNote } from "../domain/types";
+import { TREND_MARKERS, trendChoice, type BriefSelection, type Closing, type NoteTheme, type Observation } from "./briefText";
 import type { LlmJsonRequest, LlmProvider } from "./provider";
 
 export const MOCK_MODEL = "mock-v1";
@@ -200,95 +201,92 @@ export function mockParseNote(note: string): ParsedNote {
 const NullableRate = z.number().nullable();
 const MockBriefPayloadSchema = z.object({
   kind: z.enum(["weekly_reflection", "hanuiwon_visit", "obgyn_visit"]),
-  language: z.enum(["ko", "en"]),
   stats: z.object({
-    totalDaysInWindow: z.number(),
-    daysLogged: z.number(),
     energyDistribution: z.object({ low: z.number(), steady: z.number(), good: z.number() }),
-    constitutionalTrends: z.object({
-      rateDelta: z.object({
-        coldHandsFeet: NullableRate,
-        lowerAbdomenCold: NullableRate,
-        digestionGood: NullableRate,
-        sleepGood: NullableRate,
-        bloating: NullableRate,
-        pelvicTwinge: NullableRate,
-      }),
+    rateDelta: z.object({
+      coldHandsFeet: NullableRate,
+      lowerAbdomenCold: NullableRate,
+      digestionGood: NullableRate,
+      sleepGood: NullableRate,
+      bloating: NullableRate,
+      pelvicTwinge: NullableRate,
     }),
   }),
+  choices: z.object({ supplementNames: z.array(z.string()) }),
+  noteSnippets: z.array(z.string()),
 });
 type MockBriefPayload = z.infer<typeof MockBriefPayloadSchema>;
 
-const OPENERS: Record<Language, Record<MockBriefPayload["kind"], (logged: number, total: number) => string>> = {
-  en: {
-    weekly_reflection: (d, t) => `You checked in on ${d} of these ${t} days, and each entry adds to a clearer picture.`,
-    hanuiwon_visit: (d, t) => `For this 한의원 visit, your logs cover ${d} of ${t} days.`,
-    obgyn_visit: (d, t) => `For this OB/GYN visit, your logs cover ${d} of ${t} days.`,
-  },
-  ko: {
-    weekly_reflection: (d, t) => `이번 ${t}일 중 ${d}일을 기록했고, 하나하나가 몸의 흐름을 보여 줘요.`,
-    hanuiwon_visit: (d, t) => `이번 한의원 진료를 위해 ${t}일 중 ${d}일의 기록이 모였어요.`,
-    obgyn_visit: (d, t) => `이번 산부인과 진료를 위해 ${t}일 중 ${d}일의 기록이 모였어요.`,
-  },
+/** Theme cues in sanitized snippets (Korean, English, mixed); the first rule that matches any snippet wins. */
+const THEME_CUES: ReadonlyArray<readonly [RegExp, NoteTheme]> = [
+  [/푹\s?잤|숙면|잘\s?잤|slept\s+well|restful|deep\s+sleep/iu, "restful_sleep"],
+  [/잠[을이]?\s?(?:설|못|안\s?와)|못\s?잤|뒤척|깼|slept\s+(?:badly|poorly)|restless/iu, "lighter_sleep"],
+  [/속\s?편|소화\s?(?:잘|좋|편)|digestion\s+(?:good|easy|fine)/iu, "easier_digestion"],
+  [/더부룩|소화\s?안|체한|bloat/iu, "heavier_digestion"],
+  [/손발[이은]?\s?따뜻|warm\s+hands/iu, "warmer_hands"],
+  [/손발[이은]?\s?(?:차|찼|시려)|수족냉증|cold\s+hands/iu, "colder_hands"],
+  [/피곤|지침|기운\s?없|tired|exhausted|fatigue/iu, "lower_energy"],
+  [/컨디션\s?좋|기운\s?(?:좋|나)|good\s+energy|energetic/iu, "steadier_energy"],
+  [/바빴|바쁨|바쁜|야근|busy/iu, "busier_days"],
+  [/산책|걷기|요가|스트레칭|walk|yoga|stretch/iu, "gentle_movement"],
+  [/따뜻한\s?(?:식사|밥|국|차|물)|warm\s+(?:meal|soup|tea|drink)/iu, "warm_meals"],
+  [/편안|여유|calm|relaxed/iu, "calmer_days"],
+];
+
+/** Observation preference per kind (the first MAX of the available ones are selected). */
+const MOCK_ORDER: Record<MockBriefPayload["kind"], ReadonlyArray<Observation["kind"]>> = {
+  weekly_reflection: ["trend", "energy", "note_theme", "supplement_logged"],
+  hanuiwon_visit: ["trend", "note_theme", "energy", "supplement_logged"],
+  obgyn_visit: ["trend", "supplement_logged", "energy", "note_theme"],
 };
 
-/** 이 after a Hangul syllable with a final consonant, else 가. */
-function subjectParticle(word: string): "이" | "가" {
-  const code = word.charCodeAt(word.length - 1) - 0xac00;
-  return code >= 0 && code < 11172 && code % 28 !== 0 ? "이" : "가";
-}
-
-function trendSentence(payload: MockBriefPayload): string {
-  const { language } = payload;
-  const rates = payload.stats.constitutionalTrends.rateDelta;
-  for (const marker of TREND_MARKERS) {
-    const direction = trendDirection(rates[marker]);
-    if (direction !== "up" && direction !== "down") continue;
-    const phrase = TREND_MARKER_PHRASES[language][marker];
-    if (language === "en") {
-      return `In the second half, ${phrase} showed up a little ${direction === "up" ? "more" : "less"} often.`;
+function mockObservation(kind: Observation["kind"], payload: MockBriefPayload): Observation | null {
+  const { stats, choices, noteSnippets } = payload;
+  switch (kind) {
+    case "trend": {
+      // The first marker that moved; otherwise the first one that held steady.
+      const known = TREND_MARKERS.flatMap((marker) => {
+        const direction = trendChoice(stats.rateDelta[marker]);
+        return direction === null ? [] : [{ kind, marker, direction }];
+      });
+      return known.find((o) => o.direction !== "about_the_same") ?? known[0] ?? null;
     }
-    return `후반부에는 ${phrase}${subjectParticle(phrase)} 조금 ${direction === "up" ? "더 자주" : "덜"} 나타났어요.`;
+    case "energy": {
+      const { low, steady, good } = stats.energyDistribution;
+      if (low + steady + good === 0) return null;
+      // Ties resolve toward the calmer reading: steady, then good, then low.
+      return { kind, leaning: steady >= good && steady >= low ? "steady" : good >= low ? "good" : "low" };
+    }
+    case "note_theme": {
+      if (noteSnippets.length === 0) return null;
+      const cue = THEME_CUES.find(([re]) => noteSnippets.some((snippet) => re.test(snippet)));
+      return { kind, theme: cue === undefined ? "everyday_moments" : cue[1] };
+    }
+    case "supplement_logged": {
+      const [name] = choices.supplementNames;
+      return name === undefined ? null : { kind, name };
+    }
   }
-  return language === "en" ? "Body signals stayed fairly steady across the window." : "몸 신호는 기간 내내 비교적 비슷했어요.";
 }
 
-const ENERGY_SENTENCES: Record<Language, Record<"low" | "steady" | "good", string>> = {
-  en: {
-    steady: "Energy was mostly steady on the days you noted it.",
-    good: "Energy felt mostly good on the days you noted it.",
-    low: "Energy ran a little low on the days you noted it.",
-  },
-  ko: {
-    steady: "기록한 날의 에너지는 대체로 보통이었어요.",
-    good: "기록한 날의 에너지는 대체로 좋았어요.",
-    low: "기록한 날의 에너지는 조금 낮은 편이었어요.",
-  },
-};
-
-function energySentence(payload: MockBriefPayload): string | null {
-  const { low, steady, good } = payload.stats.energyDistribution;
-  if (low + steady + good === 0) return null;
-  // Ties resolve toward the calmer reading: steady, then good, then low.
-  const top = steady >= good && steady >= low ? "steady" : good >= low ? "good" : "low";
-  return ENERGY_SENTENCES[payload.language][top];
-}
-
-/** Calm 2–3 sentence narrative from the payload stats (no dates, no advice). */
-export function mockBriefNarrative(rawPayload: unknown): string | null {
+/**
+ * Deterministic structured selection from the payload (no free text): up to
+ * three observations that pass the TypeScript cross-check, in a per-kind
+ * order, plus a closing that follows the energy leaning. null for an
+ * unreadable payload; `{ observations: [] }` (a schema failure) when the
+ * payload offers nothing to select.
+ */
+export function mockBriefSelection(rawPayload: unknown): BriefSelection | null {
   const parsed = MockBriefPayloadSchema.safeParse(rawPayload);
   if (!parsed.success) return null;
   const payload = parsed.data;
-  const { daysLogged, totalDaysInWindow } = payload.stats;
-  if (daysLogged === 0) {
-    return payload.language === "en"
-      ? "There are no check-ins in this window yet, and that is completely okay. A quick tap or a short note whenever it feels right is enough."
-      : "이 기간에는 아직 기록이 없어요. 괜찮아요, 생각날 때 짧게 남겨도 충분해요.";
-  }
-  const sentences = [OPENERS[payload.language][payload.kind](daysLogged, totalDaysInWindow), trendSentence(payload)];
-  const energy = energySentence(payload);
-  if (energy !== null) sentences.push(energy);
-  return sentences.join(" ");
+  const observations = MOCK_ORDER[payload.kind]
+    .map((kind) => mockObservation(kind, payload))
+    .filter((o): o is Observation => o !== null)
+    .slice(0, 3);
+  const energy = observations.find((o) => o.kind === "energy");
+  const closing: Closing = energy === undefined ? "thank_you" : energy.leaning === "low" ? "be_gentle" : "gentle_pace";
+  return { observations, closing };
 }
 
 /* ------------------------------------------------------------------ */
@@ -311,8 +309,7 @@ export function createMockProvider(): LlmProvider {
         return mockParseNote(typeof payload.note === "string" ? payload.note : "");
       }
       if (req.task === "weekly_brief" || req.task === "clinic_brief") {
-        const narrative = mockBriefNarrative(payload);
-        return narrative === null ? {} : { narrative };
+        return mockBriefSelection(payload) ?? {};
       }
       return {};
     },

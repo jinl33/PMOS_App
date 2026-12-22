@@ -1,17 +1,21 @@
 /**
- * Weekly reflection + clinic visit briefs (SPEC §5.2, §5.3).
+ * Weekly reflection + clinic visit briefs (SPEC §5.2, §5.3; structured
+ * narrative, owner-approved 2026-12-22).
  *
- * - prepareBrief (pure, deterministic; may throw PiiLeakError): picks and
- *   sanitizes note snippets, builds the LLM payload (an allowlist of sanitized
- *   counts and trends + snippet texts: no ids, timestamps or dates), the
+ * - prepareBrief (pure, deterministic; may throw PiiLeakError): picks,
+ *   sanitizes and filters note snippets, builds the LLM payload (marker rate
+ *   deltas, the energy distribution, the allowed enums incl. supplement names,
+ *   and snippet texts: no ids, timestamps, dates or logging counts), the
  *   deterministic clinic header (never sent to the LLM), and the stale-proof
  *   cache digest.
- * - runBrief (NEVER throws): calls the provider with LLM_TIMEOUT_BRIEF_MS,
- *   guards the narrative against the payload's allowance (narrativeAllowance),
- *   and falls back to a calm template (modelUsed = FALLBACK_MODEL_USED) on any
- *   failure or rejection.
- * - Every count, date and guardrail in a brief comes from WindowStats
- *   (lib/domain); the LLM only writes the short narrative.
+ * - runBrief (NEVER throws): the LLM only SELECTS 1–3 observations from fixed
+ *   enums (BRIEF_JSON_SCHEMA). zod validates the JSON, TypeScript cross-checks
+ *   every selection against the payload (selectionMatchesPayload), renders
+ *   every sentence from reviewed ko/en templates (briefText.ts), and runs
+ *   guardNarrative on the rendered text as a backstop. Any failure serves the
+ *   calm template (modelUsed = FALLBACK_MODEL_USED). No LLM-written text ever
+ *   reaches the user.
+ * - Every count, date and guardrail in a brief comes from WindowStats (lib/domain).
  */
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -27,7 +31,22 @@ import {
   type WindowStats,
 } from "../domain/types";
 import { EnvError, getLlmEnv } from "../server/env";
-import { TREND_MARKER_LABELS, TREND_MARKERS, trendDirection } from "./briefText";
+import {
+  BRIEF_TEMPLATES,
+  CLOSINGS,
+  ENERGY_LEANINGS,
+  NOTE_THEME_MEANINGS,
+  NOTE_THEMES,
+  renderObservation,
+  TREND_DIRECTIONS,
+  TREND_MARKER_LABELS,
+  TREND_MARKERS,
+  trendChoice,
+  trendDirection,
+  type BriefSelection,
+  type Observation,
+  type TrendMarker,
+} from "./briefText";
 import { callLlmJson, defineSystemPrompt, type LlmFailureReason, type LlmProvider, type SystemPrompt } from "./provider";
 import {
   canonicalJson,
@@ -43,7 +62,7 @@ import {
 /* ------------------------------------------------------------------ */
 
 /** Bump when prompts, payload shape or templates change: it is part of the cache digest. */
-export const BRIEF_PROMPT_VERSION = "v4";
+export const BRIEF_PROMPT_VERSION = "v5";
 /** model_used of template content; such rows are never served from cache (SPEC §5.2). */
 export const FALLBACK_MODEL_USED = "fallback-template";
 
@@ -94,81 +113,226 @@ export interface FallbackBriefInput {
   stats: WindowStats;
 }
 
-/** Why runBrief served the template: an LLM failure, or a narrative the output guard rejected. */
-export type BriefFallbackReason = LlmFailureReason | "guard_rejected";
+/** Why runBrief served the template: an LLM failure, a selection that failed the cross-check
+ * (invalid_output), nothing to select from (no_observations), or a rendered narrative the guard rejected. */
+export type BriefFallbackReason = LlmFailureReason | "guard_rejected" | "no_observations";
 
 export interface BriefRunResult {
   contentMd: string;
   modelUsed: string;
   fallback: boolean;
-  /** null when the LLM narrative was used; log only this (never the content). */
+  /** null when the rendered narrative was used; log only this (never the content). */
   fallbackReason: BriefFallbackReason | null;
 }
 
-/** Structured output for every brief: one narrative string. */
+/* ------------------------------------------------------------------ */
+/* Structured output: the LLM selects, TypeScript renders               */
+/* ------------------------------------------------------------------ */
+
+const MARKER_VALUES = TREND_MARKERS as unknown as [TrendMarker, ...TrendMarker[]];
+export const MAX_OBSERVATIONS = 3;
+/** Rendered weekly text: an opener, up to MAX_OBSERVATIONS observations and a closing. */
+export const RENDERED_WEEKLY_MAX_SENTENCES = MAX_OBSERVATIONS + 2;
+
+const enumSchema = (values: readonly string[]) => ({ type: "string", enum: [...values] });
+const observationSchema = (kind: string, fields: Record<string, unknown>) => ({
+  type: "object",
+  properties: { kind: enumSchema([kind]), ...fields },
+  required: ["kind", ...Object.keys(fields)],
+});
+
+/**
+ * Structured output for every brief (Gemini responseSchema / Ollama format):
+ * 1–3 observations picked from fixed enums, plus an optional closing. No
+ * field is ever shown to the user as text; `name` must equal a payload
+ * supplement name (checked in TypeScript).
+ */
 export const BRIEF_JSON_SCHEMA: Record<string, unknown> = {
   type: "object",
-  properties: { narrative: { type: "string" } },
-  required: ["narrative"],
+  properties: {
+    observations: {
+      type: "array",
+      minItems: 1,
+      maxItems: MAX_OBSERVATIONS,
+      items: {
+        anyOf: [
+          observationSchema("trend", { marker: enumSchema(TREND_MARKERS), direction: enumSchema(TREND_DIRECTIONS) }),
+          observationSchema("energy", { leaning: enumSchema(ENERGY_LEANINGS) }),
+          observationSchema("note_theme", { theme: enumSchema(NOTE_THEMES) }),
+          observationSchema("supplement_logged", { name: { type: "string" } }),
+        ],
+      },
+    },
+    closing: enumSchema(CLOSINGS),
+  },
+  required: ["observations"],
 };
-const BriefOutputSchema = z.object({ narrative: z.string() });
+
+/** Drops null-valued keys (an optional field a provider filled with null); any other extra key fails `strictObject`. */
+function withoutNulls(value: unknown): unknown {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== null));
+}
+
+const ObservationSchema = z.preprocess(
+  withoutNulls,
+  z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("trend"), marker: z.enum(MARKER_VALUES), direction: z.enum(TREND_DIRECTIONS) }),
+    z.strictObject({ kind: z.literal("energy"), leaning: z.enum(ENERGY_LEANINGS) }),
+    z.strictObject({ kind: z.literal("note_theme"), theme: z.enum(NOTE_THEMES) }),
+    z.strictObject({ kind: z.literal("supplement_logged"), name: z.string().min(1).max(200) }),
+  ]),
+);
+
+/** zod schema for the LLM output (shape and enums only; selectionMatchesPayload does the cross-check). */
+export const BriefSelectionSchema: z.ZodType<BriefSelection> = z.preprocess(
+  withoutNulls,
+  z.strictObject({
+    observations: z.array(ObservationSchema).min(1).max(MAX_OBSERVATIONS),
+    closing: z.enum(CLOSINGS).optional(),
+  }),
+);
+
+/** What the payload offers to select from (read back from the exact payload JSON). */
+export interface BriefChoices {
+  rateDelta: Record<TrendMarker, number | null>;
+  energy: { low: number; steady: number; good: number };
+  supplementNames: string[];
+  snippetCount: number;
+}
+
+const ChoicesPayloadSchema = z.object({
+  stats: z.object({
+    rateDelta: z.object(Object.fromEntries(TREND_MARKERS.map((m) => [m, z.number().nullable()])) as Record<TrendMarker, z.ZodNullable<z.ZodNumber>>),
+    energyDistribution: z.object({ low: z.number(), steady: z.number(), good: z.number() }),
+  }),
+  choices: z.object({ supplementNames: z.array(z.string()) }),
+  noteSnippets: z.array(z.string()),
+});
+
+/** The choices in a prepared payload, or null when the payload is not a v5 brief payload. */
+export function briefChoices(payload: SanitizedLlmPayload): BriefChoices | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(payload.json);
+  } catch {
+    return null;
+  }
+  const parsed = ChoicesPayloadSchema.safeParse(value);
+  if (!parsed.success) return null;
+  const { stats, choices, noteSnippets } = parsed.data;
+  return {
+    rateDelta: stats.rateDelta,
+    energy: stats.energyDistribution,
+    supplementNames: choices.supplementNames,
+    snippetCount: noteSnippets.length,
+  };
+}
+
+/** True when at least one observation could pass the cross-check. */
+export function hasAnyChoice(c: BriefChoices): boolean {
+  return (
+    TREND_MARKERS.some((m) => trendChoice(c.rateDelta[m]) !== null) ||
+    c.energy.low + c.energy.steady + c.energy.good > 0 ||
+    c.supplementNames.length > 0 ||
+    c.snippetCount > 0
+  );
+}
+
+const selectionKey = (o: Observation) =>
+  o.kind === "trend" ? `trend:${o.marker}` : o.kind === "energy" ? "energy" : o.kind === "note_theme" ? `theme:${o.theme}` : `supplement:${o.name}`;
+
+/**
+ * Cross-checks a zod-valid selection against the payload, in TypeScript:
+ * a trend direction must match the sign of rateDelta (TREND_EPSILON); an
+ * energy leaning must be the largest bucket (ties allowed); a note theme needs
+ * at least one snippet; a supplement name must be one of the payload's names;
+ * no marker, energy, theme or name may be selected twice.
+ */
+export function selectionMatchesPayload(selection: BriefSelection, c: BriefChoices): boolean {
+  const keys = selection.observations.map(selectionKey);
+  if (new Set(keys).size !== keys.length) return false;
+  const topEnergy = Math.max(c.energy.low, c.energy.steady, c.energy.good);
+  return selection.observations.every((o) => {
+    switch (o.kind) {
+      case "trend":
+        return trendChoice(c.rateDelta[o.marker]) === o.direction;
+      case "energy":
+        return topEnergy > 0 && c.energy[o.leaning] === topEnergy;
+      case "note_theme":
+        return c.snippetCount > 0;
+      case "supplement_logged":
+        return c.supplementNames.includes(o.name);
+    }
+  });
+}
+
+/** A rendered narrative and exactly what it states: the numbers and names TypeScript inserted. */
+export interface RenderedNarrative {
+  text: string;
+  allowance: NarrativeAllowance;
+}
+
+/**
+ * Renders a cross-checked selection from the reviewed templates (briefText.ts):
+ * an optional days-logged opener computed from `stats` (when they are valid and
+ * at least one day was logged), the observations in the selected order, and
+ * the optional closing. Nothing from the LLM is inserted as text: a supplement
+ * name is the payload's own name it was matched against.
+ */
+export function renderNarrative(kind: BriefKind, language: Language, stats: WindowStats | null, selection: BriefSelection): RenderedNarrative {
+  const t = BRIEF_TEMPLATES[language];
+  const sentences: string[] = [];
+  const numbers = new Set<number>();
+  const names: string[] = [];
+  if (stats !== null && stats.daysLogged > 0) {
+    sentences.push(t.opener[kind](stats.daysLogged, stats.totalDaysInWindow));
+    numbers.add(stats.daysLogged).add(stats.totalDaysInWindow);
+  }
+  for (const observation of selection.observations) {
+    sentences.push(renderObservation(observation, language));
+    if (observation.kind === "supplement_logged") names.push(observation.name);
+  }
+  if (selection.closing !== undefined) sentences.push(t.closing[selection.closing]);
+  return { text: sentences.join(" "), allowance: { numbers, names } };
+}
 
 /* ------------------------------------------------------------------ */
 /* Prompts (module-level constants)                                    */
 /* ------------------------------------------------------------------ */
 
-const COMMON_RULES = `
-Input: one JSON object. "stats" is a deterministic summary computed in code, counts only (days logged out of totalDaysInWindow, 한약 adherence counts, energy counts, constitutional markers for the first and second half of the window, supplement day counts, regimen labels), and "noteSnippets" are anonymized excerpts of the person's own daily notes (oldest first). The input has no dates on purpose.
-Rules:
-- Summarize logged observations only, in a calm, warm, non-judgmental voice.
-- Do not mention menstruation, bleeding, cycles, ovulation, fertility or pregnancy in any way, and do not use the word 'period'. The summary table covers those facts.
-- Also stay away from anything near those topics: family planning, children, home tests, "early signs", discharge, or the body's "natural rhythm", "next phase" or "reset".
-- Never diagnose or name a condition: no "abnormal", "irregular", "red flag", "syndrome", "disorder", "consistent with" or "sounds like".
-- Never explain causes or link observations to anything: no "related to", "linked to", "caused by", "comes from", "may reflect", "may signal", and no hormones, blood sugar, circulation, inflammation, anemia or metabolism.
-- Never write any date or time reference: no calendar dates, month or weekday names, no month/day numbers such as 12/25, no ordinals such as "the 15th", no holidays, nothing about next week, next month or "soon".
-- Never forecast: nothing about what the body will do or when, no "in about two weeks", "a fortnight from now", "getting ready", "back to normal".
-- Only write numbers that appear in "stats", exactly as given. Never count days, compute averages, percentages or differences, and never write any other number, in digits or in words.
-- Never give dose or intake advice: in any sentence that mentions 한약, pouches, doses, pills, supplements, teas or medicines, use no suggestion, modal or change words (try, consider, could, might, may, should, can, more, less, keep, continue, start, stop, add, skip, increase, reduce, switch, better). Describe intake only as a logged fact, with a word such as "logged", "recorded" or "taken" (for example "한약 was logged on 19 days").
-- Never suggest a visit, test, scan or a talk with a doctor or 한의사, and never say what a clinician would want; the summary table handles visits.
-- No guilt or pressure: never "missed", "skipped", "failed", "forgot", "only", "just", "haven't", "not yet", "late", "behind", "gaps", streaks or consecutive days; any amount of logging is fine.
-- Never comment on how often or how steadily the person logged (no "thin", "lighter", "fewer entries", "tapered off", "try to jot down"); write about how the body felt instead.
-- No alarming words such as "concerning", "worrying", "serious", "urgent", "dangerous", "unusual" or "worth flagging".
-- Do not mention the days-without-natural-bleed count or any guideline note; they are shown separately.
-- Describe trends only with stats.constitutionalTrends.rateDelta (positive = more often in the second half, negative = less often, null = not enough logs). Never use the raw delta.
-- Placeholders such as [clinic] or [person] are redactions; never mention them.
-- Plain sentences only: no headings, tables, bullet lists or disclaimers.
-- Respond with JSON only: {"narrative": "<text>"}.
-한국어 규칙 (the same rules for Korean output):
-- 생리, 월경, 출혈, 주기, 배란, 가임, 임신에 관한 내용은 어떤 방식으로도 언급하지 마세요. 해당 정보는 요약표에 정리되어 있어요.
-- 가족계획, 2세, 테스트기, '좋은 소식', 하혈·비침, '자연스러운 리듬'처럼 그 주제에 가까운 표현도 쓰지 마세요.
-- 날짜나 시점을 쓰지 마세요 (예: 12월 25일, 12/25, 월말, 다음 주, 곧, 추석, 동지).
-- 몸의 앞날을 예측하지 마세요 (예: '2주 뒤', '보름쯤 지나면', '돌아올 거예요', '준비하고 있어요').
-- stats에 있는 숫자만 그대로 쓰세요. 그 밖의 숫자는 숫자로도 말로도('두 번', '세 포') 쓰지 마세요.
-- 한약·약·포·영양제·차를 언급하는 문장에는 제안이나 변화를 뜻하는 표현을 쓰지 마세요 (예: '보세요', '보면', '늘리', '줄이', '쉬어', '추가', '더', '덜', '괜찮아요'). '기록했어요', '드신 날'처럼 기록된 사실로만 쓰세요.
-- 원인이나 관련성을 말하지 마세요 (예: '~와 관련', '~때문', '~해서일 수', 빈혈, 혈당, 순환, 염증, 체질, 기혈).
-- 병원·진료·검사를 권하거나 선생님께 보여 드리라고 하지 마세요. 진료 안내는 요약표가 맡아요.
-- 죄책감을 주는 표현 금지: '거르신 날', '깜빡하신 날', '못 드신 날', '놓치신 날', '건너뛴 날', '연속 기록', '아직', '늦어'.
-- 기록을 얼마나 자주 했는지는 말하지 마세요 (예: '드문드문', '기록이 줄었어요', '남겨 보세요'). 몸의 느낌을 써 주세요.
-- '걱정', '위험', '이상 신호', '비정상', '눈여겨봐야' 같은 불안을 주는 말이나 진단명을 쓰지 마세요.
+const TASK_RULE: Record<BriefKind, string> = {
+  weekly_reflection: "Task: a weekly reflection. Pick the observations that best describe how the body felt in this window.",
+  hanuiwon_visit:
+    "Task: notes for a 한의원 (Korean medicine) consultation. Prefer warmth, lower-abdomen coldness, digestion, sleep, bloating and energy observations.",
+  obgyn_visit: "Task: notes for an OB/GYN visit. Prefer energy, sleep, digestion and pelvic-twinge observations, and the supplements that were logged.",
+};
+
+const SELECTION_RULES = `
+Input: one JSON object.
+- "stats.rateDelta": for each constitutional marker, how much more often (positive) or less often (negative) it was logged per logged day in the second half of the window than in the first half; null means not enough logs.
+- "stats.energyDistribution": how many days had low, steady or good energy.
+- "choices": every value you may use.
+- "noteSnippets": anonymized excerpts of the person's own notes, oldest first ([clinic], [person] and # are redactions).
+You never write sentences: code renders every sentence from your selection. Respond with JSON only:
+{"observations": [1 to 3 items], "closing": optional, one of choices.closings}
+Each observation is exactly one of:
+- {"kind": "trend", "marker": one of choices.markers, "direction": "more_often" | "less_often" | "about_the_same"}. Only for a marker whose rateDelta is not null: "more_often" when rateDelta >= 0.05, "less_often" when rateDelta <= -0.05, otherwise "about_the_same".
+- {"kind": "energy", "leaning": "low" | "steady" | "good"}. Only when some energy was logged; the leaning must be the largest energyDistribution count (any of the tied largest).
+- {"kind": "note_theme", "theme": one of choices.themes}. Only when there are note snippets, for a theme the snippets clearly describe.
+- {"kind": "supplement_logged", "name": one of choices.supplementNames, copied exactly}.
+Never select the same marker, theme or name twice, and add no other fields.
+Themes: ${NOTE_THEMES.map((theme) => `${theme} (${NOTE_THEME_MEANINGS[theme]})`).join("; ")}.
 `;
 
 const LANGUAGE_RULE: Record<Language, string> = {
-  en: "Write the narrative in English.",
-  ko: "Write the narrative in Korean (한국어), in a warm, polite 해요체 tone.",
-};
-
-const TASK_RULE: Record<BriefKind, string> = {
-  weekly_reflection:
-    "Task: a weekly reflection. Write 2–3 calm, supportive sentences (never more than 3) noting subtle shifts in how the body felt, e.g. in energy, warmth, digestion, or sleep.",
-  hanuiwon_visit:
-    "Task: a narrative for a 3-minute 한의원 (Korean medicine) consultation. Write 3–5 sentences, under 900 characters, about how 한약 was logged (plain facts), cold hands/feet (수족냉증), lower-abdomen coldness (아랫배 냉감), digestion, sleep depth, bloating, fatigue and pelvic twinges as described in the logs.",
-  obgyn_visit:
-    "Task: a narrative for an OB/GYN visit. Write 3–5 sentences, under 900 characters, about energy, sleep, digestion, bloating and pelvic twinges as logged, and which supplements or herbal regimens were logged (labels only, plain facts).",
+  en: "The summary is shown in English; the snippets may be in Korean, English or both.",
+  ko: "The summary is shown in Korean; the snippets may be in Korean, English or both.",
 };
 
 const buildPrompt = (kind: BriefKind, language: Language): SystemPrompt =>
   defineSystemPrompt(
-    `You write short, calm summaries for a person tracking PMOS/PCOS who takes 한약 (herbal medicine).\n${TASK_RULE[kind]}\n${LANGUAGE_RULE[language]}\n${COMMON_RULES}`,
+    `You select observations for a calm summary for a person tracking PMOS/PCOS who takes 한약 (herbal medicine).\n${TASK_RULE[kind]}\n${LANGUAGE_RULE[language]}\n${SELECTION_RULES}`,
   );
 
 export const BRIEF_SYSTEM_PROMPTS: Record<BriefKind, Record<Language, SystemPrompt>> = {
@@ -186,10 +350,37 @@ interface NoteSnippet {
   text: string;
 }
 
+/** Snippet clauses with their own trailing punctuation: sentence, line, comma and semicolon parts. */
+const SNIPPET_CLAUSE = /[^,;，；、.!?。！？\n]+[,;，；、.!?。！？\n]*|[,;，；、.!?。！？\n]+/gu;
+/**
+ * Digit + counter tokens ("Day 92", "92일째", "12/3", "3 pouches", "2.5kg"),
+ * in any script's digits: masked with "#" so no count or date in a note
+ * reaches the LLM.
+ */
+const SNIPPET_NUMBER =
+  /(?:\bday\s*)?\p{Nd}+(?:\s*[./:~-]\s*\p{Nd}+)*(?:\s*(?:일째|일차|번째|일|주|개월|달|번|포|회|차|년|월|시간|시|분|째|살|kg|days?|weeks?|months?|times|pouches?|st|nd|rd|th)(?![a-z]))?/giu;
+
+/**
+ * The LLM-safe part of an already sanitized snippet: clauses that hit the
+ * topic-ban, pregnancy or calendar-date rules are dropped, digit + counter
+ * tokens are masked, and clauses left without a letter ("Day 92," → "#,") are
+ * dropped too. "" when nothing is left.
+ */
+function filterSnippet(text: string): string {
+  const probe = (clause: string) => clause.normalize("NFKC").replace(/\p{Cf}/gu, "");
+  return (text.match(SNIPPET_CLAUSE) ?? [])
+    .filter((clause) => !SNIPPET_BANNED.some((re) => re.test(probe(clause))))
+    .map((clause) => clause.replace(SNIPPET_NUMBER, "#"))
+    .filter((clause) => /\p{L}/u.test(clause))
+    .join("")
+    .trim();
+}
+
 /**
  * Window notes only, non-empty; newest first, capped per kind; each
- * sanitizeNote'd and cut to NOTE_SNIPPET_MAX_CHARS on a safe boundary; then
- * oldest first. Ties (same date) order by text, so input order never matters.
+ * sanitizeNote'd, filtered (filterSnippet) and re-sanitized to
+ * NOTE_SNIPPET_MAX_CHARS on a safe boundary; then oldest first. Ties (same
+ * date) order by text, so input order never matters.
  */
 function selectNoteSnippets(input: PrepareBriefInput): NoteSnippet[] {
   const { stats, ctx } = input;
@@ -199,51 +390,34 @@ function selectNoteSnippets(input: PrepareBriefInput): NoteSnippet[] {
   const picked: NoteSnippet[] = [];
   for (const note of candidates) {
     if (picked.length === NOTE_SNIPPET_LIMITS[input.kind]) break;
-    const text = sanitizeNoteSnippet(note.rawNote, ctx, NOTE_SNIPPET_MAX_CHARS);
+    const filtered = filterSnippet(sanitizeNoteSnippet(note.rawNote, ctx, NOTE_SNIPPET_MAX_CHARS));
+    const text = filtered === "" ? "" : sanitizeNoteSnippet(filtered, ctx, NOTE_SNIPPET_MAX_CHARS);
     if (text !== "") picked.push({ date: note.logDate, text });
   }
   return picked.sort((a, b) => compareText(a.date, b.date) || compareText(a.text, b.text));
 }
 
-/** Regimen view for the LLM: no dates and no pill-stop flag. */
-const llmRegimen = (r: RegimenSummary) => ({ type: r.type, label: r.label, focusTags: r.focusTags });
-
-type HalfWindowCounts = WindowStats["constitutionalTrends"]["firstHalf"];
-const llmHalf = (h: HalfWindowCounts) => ({
-  totalDays: h.totalDays,
-  daysLogged: h.daysLogged,
-  coldHandsFeet: h.coldHandsFeet,
-  lowerAbdomenCold: h.lowerAbdomenCold,
-  digestionGood: h.digestionGood,
-  sleepGood: h.sleepGood,
-  bloating: h.bloating,
-  pelvicTwinge: h.pelvicTwinge,
-});
-
 /**
- * The stats the LLM sees: an explicit allowlist of counts and trends built
- * from sanitizeWindowStats (SPEC §5.2 Prompt Contract). It carries no dates at
- * all (no window or half-window dates, no regimen start/end dates, no
- * regimen-change dates), no days-without-natural-bleed count, anchor,
- * guardrail level, suppression reason or pill-stop date, and no cycle events
- * or signals. Baseline-pill regimens are left out entirely (their end IS the
- * pill stop); the deterministic header shows all of these instead.
+ * The stats the LLM sees (SPEC §5.2 Prompt Contract): marker rate deltas and
+ * the energy distribution only, from sanitizeWindowStats. No dates, day
+ * count, anchor, guardrail, pill-stop, cycle signals, logging counts
+ * (daysLogged, totalDaysInWindow, per-half counts), 한약 adherence or regimens.
  */
 function llmBriefStats(stats: WindowStats, ctx: ScrubContext) {
   const s = sanitizeWindowStats(stats, ctx);
-  const t = s.constitutionalTrends;
-  return {
-    totalDaysInWindow: s.totalDaysInWindow,
-    daysLogged: s.daysLogged,
-    hanYakAdherence: s.hanYakAdherence,
-    energyDistribution: s.energyDistribution,
-    constitutionalTrends: { firstHalf: llmHalf(t.firstHalf), secondHalf: llmHalf(t.secondHalf), delta: t.delta, rateDelta: t.rateDelta },
-    supplementDays: s.supplementDays,
-    activeRegimens: s.activeRegimens.filter((r) => !r.isBaselinePillStop).map(llmRegimen),
-    regimenChanges: s.regimenChanges
-      .filter((c) => !c.regimen.isBaselinePillStop)
-      .map((c) => ({ kind: c.kind, regimen: llmRegimen(c.regimen) })),
-  };
+  return { rateDelta: s.constitutionalTrends.rateDelta, energyDistribution: s.energyDistribution };
+}
+
+/**
+ * The only names the model may select: sanitized supplement names, distinct
+ * and sorted, whose rendered sentence passes the guard on its own (so a label
+ * such as "Prenatal" or one with a date is never offered).
+ */
+function llmSupplementNames(stats: WindowStats, ctx: ScrubContext, kind: BriefKind, language: Language): string[] {
+  const names = sanitizeWindowStats(stats, ctx).supplementDays.map((s) => s.name.trim());
+  const renderable = (name: string) =>
+    guardNarrative(BRIEF_TEMPLATES[language].supplement(name), language, kind, { numbers: new Set<number>(), names: [name] }).ok;
+  return [...new Set(names)].filter((name) => name !== "" && renderable(name)).sort(compareText);
 }
 
 /** Pure and deterministic. Throws PiiLeakError if the sanitized payload still fails assertNoPii. */
@@ -257,6 +431,14 @@ export function prepareBrief(input: PrepareBriefInput): PreparedBrief {
       language,
       promptVersion: BRIEF_PROMPT_VERSION,
       stats: llmBriefStats(stats, ctx),
+      choices: {
+        markers: [...TREND_MARKERS],
+        directions: [...TREND_DIRECTIONS],
+        energyLeanings: [...ENERGY_LEANINGS],
+        themes: [...NOTE_THEMES],
+        supplementNames: llmSupplementNames(stats, ctx, kind, language),
+        closings: [...CLOSINGS],
+      },
       // Text only, oldest first: the snippet dates stay on the server.
       noteSnippets: noteSnippets.map((n) => n.text),
     },
@@ -570,12 +752,14 @@ export function renderClinicHeaderMd(
 }
 
 /* ------------------------------------------------------------------ */
-/* Output guard (SPEC §5.2 Prompt Contract; decision log, M3 round 2)  */
+/* Output guard (backstop on rendered text; decision log, M3 rounds 2–4) */
 /* ------------------------------------------------------------------ */
 //
-// Deterministic, sentence by sentence, on NFKC-normalized text with format
-// characters removed. Any hit in any sentence rejects the whole narrative
-// (runBrief then serves the template). Rules apply to both languages at once,
+// Since v5 every narrative sentence is rendered from reviewed templates; this
+// guard still runs on the rendered text (and the pinned corpora test it on
+// free text). Deterministic, sentence by sentence, on NFKC-normalized text
+// with format characters removed. Any hit in any sentence rejects the whole
+// narrative (runBrief then serves the template). Rules apply to both languages at once,
 // because English narratives quote 한약 and Korean ones may quote Latin labels.
 //
 // 1. Topic ban: menstruation, bleeding, cycles, ovulation, fertility, pregnancy
@@ -583,54 +767,24 @@ export function renderClinicHeaderMd(
 // 2. Intake advice: an intake noun plus any suggestion, modal or change marker
 //    in the same sentence; a strong advice marker right after an intake sentence.
 // 3. Number allowlist: every number (digits, EN number words, KO number words
-//    with a counter) must be an integer from the LLM payload stats.
+//    with a counter) must be an integer in the allowance (for rendered text:
+//    the numbers TypeScript itself inserted).
 // 4. Extra layers: calendar dates, time-forward forecasts, lateness, guilt,
 //    alarm and diagnosis wording, Markdown structure.
 
-/** What a narrative may state, derived from the exact LLM payload by narrativeAllowance. */
+/** What a narrative may state: for a rendered narrative, exactly what renderNarrative inserted. */
 export interface NarrativeAllowance {
-  /** Non-negative integers present in payload.stats (counts, totals, half-window totals, |deltas|). */
+  /** Non-negative integers the narrative may state. */
   numbers: ReadonlySet<number>;
   /**
-   * Sanitized supplement names and regimen labels from payload.stats. They are
-   * extra intake nouns, and numbers inside them ("한약 Batch #2") are not
-   * checked against `numbers`.
+   * Names (e.g. supplement names) the narrative may state. They are extra
+   * intake nouns, and numbers inside them ("Omega 3") are not checked against
+   * `numbers`. Only names with a letter count.
    */
   names: ReadonlyArray<string>;
 }
 
 const NO_ALLOWANCE: NarrativeAllowance = { numbers: new Set<number>(), names: [] };
-
-/**
- * The allowance for a prepared payload: every integer anywhere under
- * `stats` (absolute value; non-integers such as rateDelta are skipped) and
- * every `name` / `label` string under `stats`. Deterministic. An unreadable
- * payload yields the empty allowance (every number is then rejected).
- */
-export function narrativeAllowance(payload: SanitizedLlmPayload): NarrativeAllowance {
-  let stats: unknown;
-  try {
-    stats = (JSON.parse(payload.json) as { stats?: unknown }).stats;
-  } catch {
-    return NO_ALLOWANCE;
-  }
-  const numbers = new Set<number>();
-  const names = new Set<string>();
-  const walk = (value: unknown): void => {
-    if (typeof value === "number") {
-      if (Number.isInteger(value)) numbers.add(Math.abs(value));
-    } else if (Array.isArray(value)) {
-      value.forEach(walk);
-    } else if (typeof value === "object" && value !== null) {
-      for (const [key, child] of Object.entries(value)) {
-        if ((key === "name" || key === "label") && typeof child === "string") names.add(child);
-        else walk(child);
-      }
-    }
-  };
-  walk(stats);
-  return { numbers, names: [...names].sort(compareText) };
-}
 
 /* --- 1. Topic ban --------------------------------------------------- */
 
@@ -1190,29 +1344,36 @@ const SENTENCE_RULES: ReadonlyArray<readonly [string, RegExp]> = [
   ["lateness", LATENESS],
 ];
 
+/** Snippet clauses hitting these rules never reach the LLM (prepareBrief's filterSnippet). */
+const SNIPPET_BANNED: readonly RegExp[] = [CYCLE_TOPIC_EN, CYCLE_TOPIC_EN_CASED, CYCLE_TOPIC_KO, PREGNANCY_EN, PREGNANCY_KO, CALENDAR_DATE];
+
 export type NarrativeGuardResult = { ok: true } | { ok: false; reason: string };
 
 /**
  * Deterministic output guard (SPEC §5.2). Rejects: empty text; more than
  * NARRATIVE_MAX_CHARS (1200) characters; for weekly_reflection (the default
- * `kind`) more than 3 sentences; text not in `language`; Markdown headings or
- * table rows. Then, per sentence: cycle / pregnancy topics, calendar dates,
- * forecasts (incl. vague body-state ones), diagnosis and alarm wording, guilt,
- * lateness, intake advice, clinic-visit / test advice, and any number that is not in `allowance.numbers` (default: none allowed). Use
- * narrativeAllowance(prepared.payload) for the allowance.
+ * `kind`) more than `weeklyMaxSentences` sentences (default 3; runBrief allows
+ * RENDERED_WEEKLY_MAX_SENTENCES for rendered text); text not in `language`;
+ * Markdown headings or table rows. Then, per sentence: cycle / pregnancy
+ * topics, calendar dates, forecasts (incl. vague body-state ones and time
+ * horizons), diagnosis, causal and alarm wording, guilt and logging pressure,
+ * lateness, intake sentences that are not a plain logged fact, clinic-visit /
+ * test advice, and any number not in `allowance.numbers` (default: none
+ * allowed). runBrief passes renderNarrative's allowance.
  */
 export function guardNarrative(
   text: string,
   language: Language,
   kind: BriefKind = "weekly_reflection",
   allowance: NarrativeAllowance = NO_ALLOWANCE,
+  weeklyMaxSentences: number = WEEKLY_MAX_SENTENCES,
 ): NarrativeGuardResult {
   const trimmed = text.trim();
   if (trimmed === "") return { ok: false, reason: "empty" };
   if (trimmed.length > NARRATIVE_MAX_CHARS) return { ok: false, reason: "too_long" };
   const probe = trimmed.normalize("NFKC").replace(/\p{Cf}/gu, "");
   const sentences = splitSentences(probe);
-  if (kind === "weekly_reflection" && sentences.length > WEEKLY_MAX_SENTENCES) {
+  if (kind === "weekly_reflection" && sentences.length > weeklyMaxSentences) {
     return { ok: false, reason: "too_many_sentences" };
   }
   if (!matchesLanguage(probe, language)) return { ok: false, reason: "wrong_language" };
@@ -1277,9 +1438,10 @@ function templateNarrative(kind: BriefKind, language: Language, counts: Template
       : "이번 주도 기록해 주셔서 고마워요. 편한 속도로 이어 가면 충분해요.";
   }
   if (counts.daysLogged === 0) {
+    // No "yet" / "아직": an empty window is not something late (NIT 5).
     return en
-      ? "There are no check-ins in this window yet, and that is completely okay. Whenever it feels right, a quick tap or a short note is enough."
-      : "이 기간에는 아직 기록이 없어요. 괜찮아요, 생각날 때 짧게 남겨도 충분해요.";
+      ? "This window is a quiet page, and that is completely okay. Whenever it feels right, a quick tap or a short note is enough."
+      : "이번 기간은 쉬어 가는 페이지예요. 괜찮아요, 생각날 때 짧게 남겨도 충분해요.";
   }
   return en
     ? `You checked in on ${counts.daysLogged} of these ${counts.totalDays} days, and every entry helps build a clearer picture. Take things at whatever pace feels right.`
@@ -1334,44 +1496,60 @@ function fallbackContent(prepared: PreparedBrief): string {
 }
 
 /**
- * Generates the narrative with LLM_TIMEOUT_BRIEF_MS and composes contentMd.
- * NEVER throws. On timeout, provider error, invalid JSON, schema mismatch,
- * PII block or invalid env (`fallbackReason` = the LlmFailureReason), or a
- * guardNarrative rejection (`"guard_rejected"`): composeFallbackBrief content,
- * `fallback: true`, `modelUsed: FALLBACK_MODEL_USED`.
+ * Asks the provider (LLM_TIMEOUT_BRIEF_MS) for a structured selection and
+ * composes contentMd from the rendered narrative. NEVER throws. Falls back to
+ * composeFallbackBrief content (`fallback: true`, `modelUsed:
+ * FALLBACK_MODEL_USED`) with `fallbackReason`:
+ * - "no_observations": the payload offers nothing to select (no provider call:
+ *   e.g. an empty window);
+ * - an LlmFailureReason: timeout, provider error, invalid JSON, zod schema
+ *   mismatch, PII block or invalid env;
+ * - "invalid_output" also when a zod-valid selection fails the cross-check
+ *   against the payload (selectionMatchesPayload);
+ * - "guard_rejected": the rendered text failed the guard backstop.
  */
 export async function runBrief(prepared: PreparedBrief, provider?: LlmProvider): Promise<BriefRunResult> {
   const { kind, language } = prepared;
+  // null only for a hand-built payload: the provider call still runs (callLlmJson
+  // re-checks the brand) and any selection then fails the cross-check.
+  const choices = briefChoices(prepared.payload);
   let reason: BriefFallbackReason;
-  try {
-    const result = await callLlmJson(
-      {
-        task: kind === "weekly_reflection" ? "weekly_brief" : "clinic_brief",
-        system: BRIEF_SYSTEM_PROMPTS[kind][language],
-        payload: prepared.payload,
-        jsonSchema: BRIEF_JSON_SCHEMA,
-        timeoutMs: getLlmEnv().LLM_TIMEOUT_BRIEF_MS,
-      },
-      BriefOutputSchema,
-      provider,
-    );
-    if (!result.ok) {
-      reason = result.reason;
-    } else {
-      const narrative = result.data.narrative.trim();
-      if (guardNarrative(narrative, language, kind, narrativeAllowance(prepared.payload)).ok) {
-        return {
-          contentMd: composeBrief(kind, language, prepared.headerMd, narrative),
-          modelUsed: result.modelUsed,
-          fallback: false,
-          fallbackReason: null,
-        };
+  if (choices !== null && !hasAnyChoice(choices)) {
+    reason = "no_observations";
+  } else {
+    try {
+      const result = await callLlmJson(
+        {
+          task: kind === "weekly_reflection" ? "weekly_brief" : "clinic_brief",
+          system: BRIEF_SYSTEM_PROMPTS[kind][language],
+          payload: prepared.payload,
+          jsonSchema: BRIEF_JSON_SCHEMA,
+          timeoutMs: getLlmEnv().LLM_TIMEOUT_BRIEF_MS,
+        },
+        BriefSelectionSchema,
+        provider,
+      );
+      if (!result.ok) {
+        reason = result.reason;
+      } else if (choices === null || !selectionMatchesPayload(result.data, choices)) {
+        reason = "invalid_output";
+      } else {
+        const stats = WindowStatsSchema.safeParse(prepared.stats).success ? prepared.stats : null;
+        const rendered = renderNarrative(kind, language, stats, result.data);
+        if (guardNarrative(rendered.text, language, kind, rendered.allowance, RENDERED_WEEKLY_MAX_SENTENCES).ok) {
+          return {
+            contentMd: composeBrief(kind, language, prepared.headerMd, rendered.text),
+            modelUsed: result.modelUsed,
+            fallback: false,
+            fallbackReason: null,
+          };
+        }
+        reason = "guard_rejected";
       }
-      reason = "guard_rejected";
+    } catch (err) {
+      // getLlmEnv throws EnvError on an invalid LLM env; anything else is a malformed PreparedBrief.
+      reason = err instanceof EnvError ? "not_configured" : "provider_error";
     }
-  } catch (err) {
-    // getLlmEnv throws EnvError on an invalid LLM env; anything else is a malformed PreparedBrief.
-    reason = err instanceof EnvError ? "not_configured" : "provider_error";
   }
   return { contentMd: fallbackContent(prepared), modelUsed: FALLBACK_MODEL_USED, fallback: true, fallbackReason: reason };
 }

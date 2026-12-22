@@ -21,7 +21,7 @@ Source of truth: `SPEC.md`. If this file and SPEC.md disagree, SPEC.md wins — 
 - `npm test` — Vitest (projects `unit` + `integration`); always `LLM_PROVIDER=mock`; no network. Integration needs `docker compose up -d db`.
 - `npm run test:unit` — unit project only (no DB)
 - `npm run test:integration` — route tests against the dedicated `pmos_tracker_test` DB (auto-created + migrated by `tests/integration/globalSetup.ts`; refuses non-local hosts and names not ending in `_test`). Files run sequentially.
-- `npm run test:e2e` — Playwright, 390x844 viewport (added in M4)
+- `npm run test:e2e` — Playwright, 390x844 viewport. Boots its own `next build` + `next start -p 3001` against the dedicated `pmos_tracker_e2e_test` DB (created, migrated and seeded by the Playwright global setup). Never uses port 3000.
 
 Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-exists=.env.local`.
 
@@ -95,6 +95,13 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - Post-login redirects use `safeNextPath()` from `lib/auth/redirect.ts` only.
 - M4: production session cookie becomes `__Host-pmos_session` (Secure, Path=/, no Domain); verify the E2E browser keeps it on http://localhost.
 - M4: push subscribe rejects endpoints whose host is loopback, private, or link-local (or allowlist known push services) before any web-push call.
+
+## M4 working rules (owner, 2026-12-22)
+- Strictly sequential: at most ONE active subagent (Frontend, then Reviewer, then Blind QA), with a git checkpoint between steps.
+- Port 3000 belongs to the owner's live `npm run dev` preview (dev DB, 390x844 frame). Never bind 3000, never stop that server, and never run `npm run db:seed` or write to the dev DB unless the owner asks. `next build` is safe to run alongside it (Next 16 dev writes to `.next/dev`).
+- Frontend builds screens in this order, running `npm run typecheck` after each: (1) shared shell (palette tokens, BottomNav, KR/EN toggle, restyled /login); (2) `/` Today; (3) `/timeline`; (4) `/briefs` (+ print CSS); (5) `/settings` + `app/manifest.ts` + `public/sw.js`.
+- Any server-side Web Push sending helper must refuse redirects and send only to an allowlist of push services: `*.push.apple.com`, `fcm.googleapis.com`, `updates.push.services.mozilla.com`. Subscribe already rejects loopback/private/link-local hosts; apply the same allowlist there too.
+- M4 Reviewer focus: zero-guilt copy, tap targets >= 48px, KR/EN string completeness, header rendering when daysWithoutNaturalBleed is null (active pill regimen).
 
 ## Scope guard (V1)
 No pgvector, RAG, CV/OCR, OAuth providers, Python services, or cycle/ovulation prediction ML.

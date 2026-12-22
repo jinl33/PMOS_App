@@ -15,6 +15,7 @@ import {
   type LlmProvider,
 } from "@/lib/ai/provider";
 import { PiiLeakError, toSanitizedLlmPayload, type SanitizedLlmPayload } from "@/lib/ai/sanitize";
+import { BriefSelectionSchema } from "@/lib/ai/generateBrief";
 import { PARSE_NOTE_JSON_SCHEMA } from "@/lib/ai/parseNote";
 import { ParsedNoteSchema } from "@/lib/domain/types";
 
@@ -201,7 +202,7 @@ describe("mock provider", () => {
     const odd = toSanitizedLlmPayload(["not", "an", "object"], {});
     const result = await callLlmJson(
       request({ task: "weekly_brief", payload: odd }),
-      z.object({ narrative: z.string() }),
+      BriefSelectionSchema,
     );
     expect(result).toEqual({ ok: false, reason: "invalid_output", modelUsed: "mock:mock-v1" });
     const unknownTask = await callLlmJson(request({ task: "other" as never }), OK_SCHEMA);

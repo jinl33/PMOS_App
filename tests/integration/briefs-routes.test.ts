@@ -129,7 +129,11 @@ describe("POST /api/briefs/weekly", () => {
     const { brief } = await ok(res);
     expect(brief.dateTo).toBe(todayInTimeZone("Asia/Seoul"));
     expect(brief.language).toBe("ko");
-    expect(brief.modelUsed).toBe(MOCK_MODEL_USED);
+    // The seed is anchored at DAY, so the window ending today has no logs: nothing for the
+    // LLM to select (v5 structured narrative), so the calm template is served without a call.
+    expect(brief.computedStats.daysLogged).toBe(0);
+    expect(brief.modelUsed).toBe(FALLBACK_MODEL_USED);
+    expect(warn.mock.calls.map((args) => args.join(" "))).toEqual(["[briefs/weekly] brief fallback stored: reason=no_observations"]);
   });
 
   it("cache hit returns the identical brief (same id, content, createdAt) without a provider call", async () => {
@@ -327,7 +331,7 @@ describe("brief fallback (template) rows are never served from cache", () => {
     );
   });
 
-  it("a narrative that fails the output guard (calendar date) → template", async () => {
+  it("free text instead of a selection (a v4 narrative with a calendar date) → template", async () => {
     __setLlmProviderForTests(
       spyProvider(() => ({ narrative: "Your next period should start on 2026-12-15. Keep going." })).provider,
     );
@@ -344,7 +348,7 @@ describe("brief fallback (template) rows are never served from cache", () => {
     expect(lines).toEqual(["[briefs/clinic] brief fallback stored: reason=provider_error"]);
   });
 
-  it("logs only the fallbackReason when a fallback is stored: guard_rejected", async () => {
+  it("logs only the fallbackReason when a fallback is stored: invalid_output (free text, v5 structured narrative)", async () => {
     const narrative = "Your period might come back soon.";
     const { provider, calls } = spyProvider(() => ({ narrative }));
     __setLlmProviderForTests(provider);
@@ -353,7 +357,19 @@ describe("brief fallback (template) rows are never served from cache", () => {
     expect(brief.modelUsed).toBe(FALLBACK_MODEL_USED);
     expect(brief.contentMd).not.toContain(narrative);
     const lines = warn.mock.calls.map((args) => args.join(" "));
-    expect(lines).toEqual(["[briefs/weekly] brief fallback stored: reason=guard_rejected"]);
+    expect(lines).toEqual(["[briefs/weekly] brief fallback stored: reason=invalid_output"]);
+  });
+
+  it("hostile free text inside an otherwise valid selection field → template, logged as invalid_output", async () => {
+    const hostile = "Your period will come in 2 weeks";
+    const { provider, calls } = spyProvider(() => ({ observations: [{ kind: "note_theme", theme: hostile }] }));
+    __setLlmProviderForTests(provider);
+    const { brief } = await ok(weekly());
+    expect(calls).toHaveLength(1);
+    expect(brief.modelUsed).toBe(FALLBACK_MODEL_USED);
+    expect(brief.contentMd).not.toContain(hostile);
+    const lines = warn.mock.calls.map((args) => args.join(" "));
+    expect(lines).toEqual(["[briefs/weekly] brief fallback stored: reason=invalid_output"]);
   });
 
   it.each([

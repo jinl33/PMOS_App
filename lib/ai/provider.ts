@@ -85,7 +85,8 @@ export const modelLabel = (provider: Pick<LlmProvider, "name" | "model">) => `${
  * SPEC §5.1 schemas use OpenAPI's `nullable: true` (what Gemini's
  * `responseSchema` expects). Ollama's `format` takes standard JSON Schema, so
  * `nullable` becomes a `["<type>", "null"]` type union (and `null` joins any
- * `enum`). Pure; nested `properties` / `items` are converted recursively.
+ * `enum`). Pure; nested `properties`, `items` and `anyOf` branches are
+ * converted recursively; `enum` values are kept as they are.
  */
 export function toStandardJsonSchema(schema: unknown): unknown {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return schema;
@@ -97,6 +98,8 @@ export function toStandardJsonSchema(schema: unknown): unknown {
       out[key] = Object.fromEntries(Object.entries(value).map(([k, v]) => [k, toStandardJsonSchema(v)]));
     } else if (key === "items") {
       out[key] = toStandardJsonSchema(value);
+    } else if (key === "anyOf" && Array.isArray(value)) {
+      out[key] = value.map(toStandardJsonSchema);
     } else {
       out[key] = value;
     }

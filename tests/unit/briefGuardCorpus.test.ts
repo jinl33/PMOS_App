@@ -6,57 +6,25 @@
  * reject on purpose (the template is served instead), so the trade-off is
  * visible and counted.
  *
- * The allowance is the real one runBrief uses: narrativeAllowance over the
- * payload prepareBrief builds from FIXTURE_STATS. Its numbers are
- * {0, 1, 2, 3, 4, 5, 6, 9, 11, 12, 15, 19, 22, 30, 31}; the number entries
- * below use values outside that set.
- *
- * REVIEWER_ROUND3_MISSES pins every narrative the M3 round 3 re-review got
- * past the guard, verbatim, under the reviewer's own allowance (REVIEW_ALLOWANCE:
- * a 30-day OB/GYN payload over the guardrail-92 seed).
+ * Since v5 (structured narrative) runBrief only guards text TypeScript
+ * rendered from reviewed templates, with exactly the numbers and names it
+ * inserted. This corpus keeps testing the guard function directly on free
+ * text, with the generous allowances the v4 payload produced, pinned as
+ * constants so every entry keeps its meaning:
+ * - ALLOWANCE: a 30-day OB/GYN fixture (counts, totals, half totals, |deltas|),
+ *   {0, 1, 2, 3, 4, 5, 6, 9, 11, 12, 15, 19, 22, 30, 31}; the number entries
+ *   below use values outside that set.
+ * - REVIEW_ALLOWANCE: the reviewer's own round 3 allowance (a 30-day OB/GYN
+ *   payload over the guardrail-92 seed). REVIEWER_ROUND3_MISSES pins every
+ *   narrative that re-review got past the guard, verbatim.
  */
 import { describe, expect, it } from "vitest";
-import { buildScenario } from "@/db/scenarios";
-import { guardNarrative, narrativeAllowance, prepareBrief, type BriefKind } from "@/lib/ai/generateBrief";
-import { buildScrubContext } from "@/lib/ai/sanitize";
-import { addDays } from "@/lib/domain/dates";
-import { computeWindowStats } from "@/lib/domain/stats";
-import { WindowStatsSchema, type DailyLog, type IsoDate, type Language, type Regimen } from "@/lib/domain/types";
+import { guardNarrative, type BriefKind, type NarrativeAllowance } from "@/lib/ai/generateBrief";
+import type { Language } from "@/lib/domain/types";
 
-const FIXTURE_STATS = WindowStatsSchema.parse({
-  dateFrom: "2026-11-22",
-  dateTo: "2026-12-21",
-  totalDaysInWindow: 30,
-  daysLogged: 22,
-  daysWithoutNaturalBleed: 60,
-  anchorType: "pill_stop",
-  anchorDate: "2026-10-22",
-  guardrailLevel: "none",
-  countSuppressedReason: null,
-  pillStopDate: "2026-10-22",
-  hanYakAdherence: { daysWithAnyDose: 19, daysWithFullTwoDoses: 11, totalPouchesLogged: 31 },
-  energyDistribution: { low: 2, steady: 9, good: 5 },
-  cycleEvents: [{ date: "2026-12-03", signal: "spotting" }],
-  constitutionalTrends: {
-    firstHalf: { dateFrom: "2026-11-22", dateTo: "2026-12-06", totalDays: 15, daysLogged: 11, coldHandsFeet: 6, lowerAbdomenCold: 3, digestionGood: 4, sleepGood: 5, bloating: 2, pelvicTwinge: 1 },
-    secondHalf: { dateFrom: "2026-12-07", dateTo: "2026-12-21", totalDays: 15, daysLogged: 11, coldHandsFeet: 3, lowerAbdomenCold: 3, digestionGood: 6, sleepGood: 5, bloating: 2, pelvicTwinge: 2 },
-    delta: { coldHandsFeet: -3, lowerAbdomenCold: 0, digestionGood: 2, sleepGood: 0, bloating: 0, pelvicTwinge: 1 },
-    rateDelta: { coldHandsFeet: -0.27, lowerAbdomenCold: 0, digestionGood: 0.18, sleepGood: 0.04, bloating: -0.04, pelvicTwinge: null },
-  },
-  supplementDays: [
-    { name: "Inositol", days: 12 },
-    { name: "Vitamin D", days: 1 },
-  ],
-  activeRegimens: [
-    { type: "han_yak", label: "한약 Batch #2", focusTags: ["warmth"], startedAt: "2026-11-26", endedAt: null, isBaselinePillStop: false },
-    { type: "supplement", label: "Inositol", focusTags: [], startedAt: "2026-11-01", endedAt: null, isBaselinePillStop: false },
-  ],
-  regimenChanges: [],
-});
-
-const ALLOWANCE = narrativeAllowance(
-  prepareBrief({ kind: "obgyn_visit", language: "en", lookbackDays: 30, stats: FIXTURE_STATS, notes: [], ctx: {} }).payload,
-);
+const allowance = (numbers: number[], names: string[]): NarrativeAllowance => ({ numbers: new Set(numbers), names });
+/** The v4 payload allowance of the 30-day OB/GYN fixture (pinned). */
+const ALLOWANCE = allowance([0, 1, 2, 3, 4, 5, 6, 9, 11, 12, 15, 19, 22, 30, 31], ["Inositol", "Vitamin D", "한약 Batch #2"]);
 const CLINIC: BriefKind = "obgyn_visit";
 const guard = (text: string, language: Language) => guardNarrative(text, language, CLINIC, ALLOWANCE);
 
@@ -656,29 +624,8 @@ const ALARM_DIAGNOSIS: Corpus = {
 /* REJECT: every M3 round 3 re-review miss, verbatim                   */
 /* ------------------------------------------------------------------ */
 
-const TODAY: IsoDate = "2026-12-21";
-
-/** The reviewer's allowance: a 30-day OB/GYN payload over the guardrail-92 seed scenario. */
-function reviewAllowance() {
-  const scenario = buildScenario("guardrail-92", TODAY);
-  const regimens: Regimen[] = scenario.regimens.map((r, i) => ({
-    ...r,
-    id: `00000000-0000-4000-8000-00000000000${i}`,
-    createdAt: "2026-01-01T00:00:00.000Z",
-  }));
-  const logs: DailyLog[] = scenario.logs.map((l) => ({
-    ...l,
-    llmParsedJson: null,
-    userVerified: true,
-    createdAt: "2026-01-01T00:00:00.000Z",
-    updatedAt: "2026-01-01T00:00:00.000Z",
-  }));
-  const stats = computeWindowStats({ dateFrom: addDays(TODAY, -29), dateTo: TODAY, logs, regimens });
-  return narrativeAllowance(
-    prepareBrief({ kind: "obgyn_visit", language: "en", lookbackDays: 30, stats, notes: [], ctx: buildScrubContext(regimens) }).payload,
-  );
-}
-const REVIEW_ALLOWANCE = reviewAllowance();
+/** The reviewer's round 3 allowance: the v4 payload of a 30-day OB/GYN brief over the guardrail-92 seed (pinned). */
+const REVIEW_ALLOWANCE = allowance([0, 1, 2, 3, 4, 5, 9, 11, 14, 15, 20, 24, 30], ["Inositol", "Magnesium", "Vitamin D", "한약 Batch #2"]);
 
 const REVIEWER_ROUND3_MISSES: ReadonlyArray<readonly [string, Corpus]> = [
   [
@@ -1056,7 +1003,7 @@ const REJECT_CATEGORIES: ReadonlyArray<readonly [string, Corpus]> = [
 const LANGUAGES: Language[] = ["en", "ko"];
 
 describe("brief guard corpus: the allowance fixture", () => {
-  it("allows exactly the integers in the payload stats", () => {
+  it("pins the v4 fixture allowance", () => {
     expect([...ALLOWANCE.numbers].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6, 9, 11, 12, 15, 19, 22, 30, 31]);
     expect(ALLOWANCE.names).toEqual(["Inositol", "Vitamin D", "한약 Batch #2"]);
   });
@@ -1105,7 +1052,7 @@ describe("brief guard corpus: calm narratives", () => {
 });
 
 describe("brief guard corpus: M3 round 3 reviewer misses (verbatim)", () => {
-  it("uses the reviewer's allowance (guardrail-92 seed, 30-day OB/GYN payload)", () => {
+  it("uses the reviewer's pinned allowance (guardrail-92 seed, 30-day OB/GYN v4 payload)", () => {
     expect([...REVIEW_ALLOWANCE.numbers].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 9, 11, 14, 15, 20, 24, 30]);
     expect(REVIEW_ALLOWANCE.names).toEqual(["Inositol", "Magnesium", "Vitamin D", "한약 Batch #2"]);
   });
