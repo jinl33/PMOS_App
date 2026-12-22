@@ -10,6 +10,7 @@ import {
 import { apiJson, isUnauthorized, useLoginRedirect } from "../apiClient";
 import BottomSheet from "../BottomSheet";
 import { useStrings } from "../LocaleProvider";
+import { parseTags } from "./regimenHelpers";
 import Switch from "../Switch";
 
 const inputClass =
@@ -18,20 +19,6 @@ const inputClass =
 const MAX_TAGS = 12;
 const MAX_TAG_CHARS = 40;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-/** "a, b，c、d" → ["a", "b", "c", "d"] (trimmed, empty and duplicate entries dropped). */
-export function parseTags(text: string): string[] {
-  const seen = new Set<string>();
-  const tags: string[] = [];
-  for (const raw of text.split(/[,，、\n]/)) {
-    const tag = raw.trim();
-    if (tag && !seen.has(tag)) {
-      seen.add(tag);
-      tags.push(tag);
-    }
-  }
-  return tags;
-}
 
 type ErrorKey = "errorName" | "errorDates" | "errorTags" | "errorSave";
 

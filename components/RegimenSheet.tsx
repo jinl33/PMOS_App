@@ -76,6 +76,9 @@ function RegimenForm({
   const [isPill, setIsPill] = useState(false);
   const [error, setError] = useState<ErrorKey | null>(null);
   const [saving, setSaving] = useState(false);
+  // Set when the new regimen was created but closing the previous one failed:
+  // Save then retries only that PATCH, so a regimen is never created twice.
+  const [pendingClose, setPendingClose] = useState<{ id: string; endedAt: IsoDate } | null>(null);
 
   const closing = mode === "switch" ? (active.find((regimen) => regimen.id === closeId) ?? null) : null;
   const validStart = /^\d{4}-\d{2}-\d{2}$/.test(startedAt);
@@ -86,9 +89,40 @@ function RegimenForm({
     if (regimen) setType(regimen.type);
   }
 
+  /** PATCH endedAt on the regimen being replaced. On failure, remember it for a retry. */
+  async function closePrevious(target: { id: string; endedAt: IsoDate }): Promise<boolean> {
+    try {
+      await apiJson(`/api/regimens/${target.id}`, RegimenResponseSchema, {
+        method: "PATCH",
+        body: { endedAt: target.endedAt },
+      });
+      setPendingClose(null);
+      return true;
+    } catch (err) {
+      if (isUnauthorized(err)) {
+        redirectToLogin();
+        return false;
+      }
+      setPendingClose(target);
+      setError("errorPartial");
+      return false;
+    }
+  }
+
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (saving) return;
+    if (pendingClose) {
+      setSaving(true);
+      setError(null);
+      const closed = await closePrevious(pendingClose);
+      setSaving(false);
+      if (closed) {
+        onChanged();
+        onDone();
+      }
+      return;
+    }
     const label = name.trim();
     if (!label) return setError("errorName");
     if (!validStart) return setError("errorDates");
@@ -111,18 +145,10 @@ function RegimenForm({
       if (isUnauthorized(err)) return redirectToLogin();
       return setError("errorSave");
     }
-    if (closing) {
-      try {
-        await apiJson(`/api/regimens/${closing.id}`, RegimenResponseSchema, {
-          method: "PATCH",
-          body: { endedAt: addDays(startedAt, -1) },
-        });
-      } catch (err) {
-        onChanged();
-        setSaving(false);
-        if (isUnauthorized(err)) return redirectToLogin();
-        return setError("errorPartial");
-      }
+    if (closing && !(await closePrevious({ id: closing.id, endedAt: addDays(startedAt, -1) }))) {
+      onChanged();
+      setSaving(false);
+      return;
     }
     onChanged();
     onDone();
@@ -130,6 +156,8 @@ function RegimenForm({
 
   return (
     <form onSubmit={onSubmit} className="flex flex-col gap-5" noValidate>
+      {/* Locked while only the close-previous retry is left. */}
+      <fieldset disabled={pendingClose !== null} className="contents">
       {active.length > 0 ? (
         <fieldset className="flex flex-col gap-2">
           <legend id={`${ids}-mode`} className="mb-2 text-sm font-semibold">
@@ -241,6 +269,8 @@ function RegimenForm({
           </p>
         </div>
       ) : null}
+
+      </fieldset>
 
       {error ? (
         <p role="alert" className="rounded-xl border border-terracotta/40 bg-terracotta-soft px-3 py-2 text-sm text-charcoal">

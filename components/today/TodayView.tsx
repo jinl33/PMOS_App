@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { TodayResponseSchema, type DailyLog, type DailyLogPatch, type IsoDate, type TodayResponse } from "@/lib/domain/types";
 import { apiJson, isUnauthorized, useLoginRedirect } from "../apiClient";
+import { localIsoDate } from "../localDate";
 import CheckInCard from "../CheckInCard";
 import GuardrailBanner from "../GuardrailBanner";
 import { useLocale, useStrings } from "../LocaleProvider";
@@ -19,6 +20,7 @@ import DayHeader from "./DayHeader";
  * Optimistic saves via useLogSaves (serialized PUTs in tap order; failures
  * snap back with a calm toast). After a cycle change or a note, a queued
  * GET /api/today reconciles header, banner and log with the server.
+ * "today" is the device's local date (SPEC §4), sent as ?date= on every load.
  */
 export default function TodayView() {
   const t = useStrings();
@@ -30,17 +32,17 @@ export default function TodayView() {
   const [requestedDate, setRequestedDate] = useState<IsoDate | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [view, setView] = useState<TodayResponse | null>(null);
-  const [serverToday, setServerToday] = useState<IsoDate | null>(null);
+  const [today, setToday] = useState<IsoDate | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
-    const url = requestedDate ? `/api/today?date=${requestedDate}` : "/api/today";
-    apiJson(url, TodayResponseSchema, { signal: controller.signal })
+    const date = requestedDate ?? localIsoDate();
+    apiJson(`/api/today?date=${date}`, TodayResponseSchema, { signal: controller.signal })
       .then((data) => {
         setView(data);
         setLoadFailed(false);
-        if (requestedDate === null) setServerToday(data.date);
+        if (requestedDate === null) setToday(data.date);
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
@@ -106,7 +108,7 @@ export default function TodayView() {
     );
   }
 
-  if (!view || !serverToday) return <PageSkeleton />;
+  if (!view || !today) return <PageSkeleton />;
 
   const switching = requestedDate !== null && view.date !== requestedDate;
   const log = overlay(view.date, view.log);
@@ -118,7 +120,7 @@ export default function TodayView() {
         t={t}
         locale={locale}
         date={view.date}
-        serverToday={serverToday}
+        today={today}
         amenorrheaState={state}
         regimenLabel={view.headerRegimenLabel}
         onSelectDate={selectDate}
@@ -126,7 +128,7 @@ export default function TodayView() {
       />
 
       {state.guardrailLevel === "obgyn_check_nudge" && state.daysWithoutNaturalBleed !== null ? (
-        <GuardrailBanner days={state.daysWithoutNaturalBleed} today={serverToday} />
+        <GuardrailBanner days={state.daysWithoutNaturalBleed} today={today} />
       ) : null}
 
       <CheckInCard log={log} onSave={save} disabled={switching} />

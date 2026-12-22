@@ -2,6 +2,7 @@
 
 import { useId } from "react";
 import type { IsoDate, WeeklyBriefRequest } from "@/lib/domain/types";
+import { localIsoDate } from "../localDate";
 import { useLocale, useStrings } from "../LocaleProvider";
 import { BriefCardFrame, BriefOutput, BriefStatusLine, PRIMARY_BUTTON, useWindowRange } from "./BriefParts";
 import { useBriefRequest } from "./useBriefRequest";
@@ -28,8 +29,7 @@ export default function WeeklyCard({
   const loading = status === "loading";
 
   async function prepare() {
-    const body: WeeklyBriefRequest = { language: locale };
-    if (today) body.dateTo = today;
+    const body: WeeklyBriefRequest = { language: locale, dateTo: today ?? localIsoDate() };
     if (result) body.forceRegenerate = true;
     if (await request(body)) onGenerated();
   }

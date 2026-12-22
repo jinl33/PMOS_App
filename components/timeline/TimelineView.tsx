@@ -12,6 +12,7 @@ import {
   type Regimen,
 } from "@/lib/domain/types";
 import { apiJson, isUnauthorized, useLoginRedirect } from "../apiClient";
+import { localIsoDate } from "../localDate";
 import ChoiceGroup from "../ChoiceGroup";
 import { useLocale, useStrings } from "../LocaleProvider";
 import PageHeading from "../PageHeading";
@@ -54,7 +55,8 @@ export default function TimelineView() {
     const controller = new AbortController();
     const { signal } = controller;
     (async () => {
-      const { date: today } = await apiJson("/api/today", TodayResponseSchema, { signal });
+      // The device's local date is "today" and the range end (SPEC §4).
+      const { date: today } = await apiJson(`/api/today?date=${localIsoDate()}`, TodayResponseSchema, { signal });
       const from = addDays(today, -(MAX_RANGE - 1));
       const [logsRes, regimensRes] = await Promise.all([
         apiJson(`/api/logs?from=${from}&to=${today}`, LogsRangeResponseSchema, { signal }),

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { flushSync } from "react-dom";
 import { TodayResponseSchema, type BriefType, type TodayResponse } from "@/lib/domain/types";
 import { apiJson, isUnauthorized, useLoginRedirect } from "../apiClient";
+import { localIsoDate } from "../localDate";
 import { useStrings } from "../LocaleProvider";
 import PageHeading from "../PageHeading";
 import ClinicCard from "./ClinicCard";
@@ -11,8 +12,8 @@ import WeeklyCard from "./WeeklyCard";
 
 /**
  * /briefs — weekly reflection + clinic visit briefs (SPEC §7). Page load only
- * reads /api/today (for the window end date and the soft_info note); every
- * brief is generated from a button press.
+ * reads /api/today for the device's local date (the window end, SPEC §4) and
+ * the soft_info note; every brief is generated from a button press.
  *
  * Print: the brief printed last (or generated last) is the only card that
  * prints, without its controls; nav, headings and other cards are hidden.
@@ -25,12 +26,12 @@ export default function BriefsView() {
 
   useEffect(() => {
     const controller = new AbortController();
-    apiJson("/api/today", TodayResponseSchema, { signal: controller.signal })
+    apiJson(`/api/today?date=${localIsoDate()}`, TodayResponseSchema, { signal: controller.signal })
       .then(setToday)
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
         if (isUnauthorized(err)) redirectToLogin();
-        // Anything else: briefs still work (the server picks today); the note just stays hidden.
+        // Anything else: briefs still work (the cards send the local date); the note just stays hidden.
       });
     return () => controller.abort();
   }, [redirectToLogin]);

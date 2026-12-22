@@ -4,6 +4,7 @@ import { useEffect, useId, useState } from "react";
 import { RegimensResponseSchema, TodayResponseSchema, type IsoDate, type Regimen } from "@/lib/domain/types";
 import { apiJson, isUnauthorized, useLoginRedirect } from "../apiClient";
 import LanguageToggle from "../LanguageToggle";
+import { localIsoDate } from "../localDate";
 import { useLocale, useStrings } from "../LocaleProvider";
 import PageHeading from "../PageHeading";
 import RegimenSheet from "../RegimenSheet";
@@ -40,7 +41,7 @@ export default function SettingsView() {
     const controller = new AbortController();
     const { signal } = controller;
     Promise.all([
-      apiJson("/api/today", TodayResponseSchema, { signal }),
+      apiJson(`/api/today?date=${localIsoDate()}`, TodayResponseSchema, { signal }),
       apiJson("/api/regimens", RegimensResponseSchema, { signal }),
     ])
       .then(([today, regimens]) => {

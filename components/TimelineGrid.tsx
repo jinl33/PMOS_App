@@ -1,7 +1,6 @@
 "use client";
 
 import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
-import { diffDays } from "@/lib/domain/dates";
 import type { DailyLog, IsoDate, Regimen } from "@/lib/domain/types";
 import type { Dictionary, Locale } from "@/lib/i18n/strings";
 import { formatIsoDate } from "./format";
@@ -17,29 +16,7 @@ import {
   sleepTone,
   warmthTone,
 } from "./timeline/marks";
-
-interface RegimenRow {
-  regimen: Regimen;
-  start: number;
-  end: number;
-}
-
-/** Regimens overlapping [days[0], today], clamped to the visible columns. Future dates are ignored. */
-export function regimenRows(regimens: readonly Regimen[], days: readonly IsoDate[], today: IsoDate): RegimenRow[] {
-  const from = days[0];
-  const rows: RegimenRow[] = [];
-  for (const regimen of regimens) {
-    if (regimen.startedAt > today) continue;
-    const endDate = regimen.endedAt && regimen.endedAt < today ? regimen.endedAt : today;
-    if (endDate < from) continue;
-    rows.push({
-      regimen,
-      start: Math.max(0, diffDays(regimen.startedAt, from)),
-      end: Math.min(days.length - 1, diffDays(endDate, from)),
-    });
-  }
-  return rows;
-}
+import { regimenRows } from "./timeline/regimenRows";
 
 function tickStep(n: number): number {
   return n <= 14 ? 2 : n <= 30 ? 7 : 15;
@@ -126,13 +103,14 @@ export default function TimelineGrid({
     { key: "sleep", label: t.timeline.laneSleep, height: ROW.lane, render: (log) => <ToneMark tone={log ? sleepTone(log.bodySignals) : null} /> },
   ];
 
-  const spanText = (regimen: Regimen) => {
-    const ongoing = regimen.endedAt === null || regimen.endedAt >= today;
-    return t.timeline.regimenSpan(
+  const spanText = (regimen: Regimen) =>
+    t.timeline.regimenSpan(
       formatIsoDate(regimen.startedAt, locale, { month: "short", day: "numeric" }),
-      ongoing ? t.timeline.ongoing : formatIsoDate(regimen.endedAt ?? today, locale, { month: "short", day: "numeric" }),
+      // "Ongoing" only while there is no end date; an end on or before today shows that date.
+      regimen.endedAt === null
+        ? t.timeline.ongoing
+        : formatIsoDate(regimen.endedAt, locale, { month: "short", day: "numeric" }),
     );
-  };
 
   return (
     <div className="flex flex-col gap-3">
@@ -199,10 +177,9 @@ export default function TimelineGrid({
           {/* Regimen bars. */}
           {rows.length > 0 ? (
             rows.map((row) => {
-              const ongoing = row.regimen.endedAt === null || row.regimen.endedAt >= today;
-              // Flat ends mean "continues beyond the visible range" (before the window, or ongoing).
-              const roundLeft = row.regimen.startedAt >= days[0] ? "rounded-l-full" : "";
-              const roundRight = ongoing ? "" : "rounded-r-full";
+              // Flat ends mean "continues beyond the visible range" (before the window, or no end yet).
+              const roundLeft = row.openStart ? "" : "rounded-l-full";
+              const roundRight = row.openEnd ? "" : "rounded-r-full";
               const alignRight = row.start / n > 0.6;
               return (
                 <div key={row.regimen.id} aria-hidden="true" className={`relative ${ROW.regimen}`}>

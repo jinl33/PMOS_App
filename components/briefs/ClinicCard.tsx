@@ -3,6 +3,7 @@
 import { useId, useState } from "react";
 import type { ClinicBriefRequest, ClinicBriefType, IsoDate, Language } from "@/lib/domain/types";
 import ChoiceGroup from "../ChoiceGroup";
+import { localIsoDate } from "../localDate";
 import { useLocale, useStrings } from "../LocaleProvider";
 import {
   BriefCardFrame,
@@ -63,8 +64,7 @@ export default function ClinicCard({
   }
 
   function prepare() {
-    const body: ClinicBriefRequest = { briefType, lookbackDays: lookback, language };
-    if (today) body.dateTo = today;
+    const body: ClinicBriefRequest = { briefType, lookbackDays: lookback, language, dateTo: today ?? localIsoDate() };
     void run(body);
   }
 

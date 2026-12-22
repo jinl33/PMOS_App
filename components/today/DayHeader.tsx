@@ -4,27 +4,7 @@ import { addDays } from "@/lib/domain/dates";
 import type { AmenorrheaState, IsoDate } from "@/lib/domain/types";
 import type { Dictionary, Locale } from "@/lib/i18n/strings";
 import { formatIsoDate } from "../format";
-
-/**
- * Header text (SPEC §7, AGENTS.md M4 rule):
- * - count known: "Day N · <label>" (or "Day N" without a label);
- * - count null (no data yet, or an active pill regimen): the label ONLY —
- *   no "Day", no dash, no dangling separator;
- * - both null: a calm neutral title.
- */
-export function headerTitle(t: Dictionary, state: AmenorrheaState, regimenLabel: string | null): string {
-  const label = regimenLabel?.trim() ? regimenLabel.trim() : null;
-  const days = state.countSuppressedReason === null ? state.daysWithoutNaturalBleed : null;
-  if (days !== null) return label ? t.today.dayWithLabel(days, label) : t.today.dayOnly(days);
-  return label ?? t.today.neutralTitle;
-}
-
-/** "Today" / "Yesterday" relative to the server's today, else a short date. */
-export function relativeDayLabel(t: Dictionary, locale: Locale, date: IsoDate, serverToday: IsoDate): string {
-  if (date === serverToday) return t.today.todayLabel;
-  if (date === addDays(serverToday, -1)) return t.today.yesterdayLabel;
-  return formatIsoDate(date, locale, { month: "short", day: "numeric" });
-}
+import { headerTitle, relativeDayLabel } from "./headerTitle";
 
 function Chevron({ direction }: { direction: "left" | "right" }) {
   return (
@@ -39,7 +19,7 @@ export default function DayHeader({
   t,
   locale,
   date,
-  serverToday,
+  today,
   amenorrheaState,
   regimenLabel,
   onSelectDate,
@@ -48,14 +28,14 @@ export default function DayHeader({
   t: Dictionary;
   locale: Locale;
   date: IsoDate;
-  serverToday: IsoDate;
+  today: IsoDate;
   amenorrheaState: AmenorrheaState;
   regimenLabel: string | null;
   onSelectDate: (date: IsoDate) => void;
   disabled: boolean;
 }) {
   const prev = addDays(date, -1);
-  const next = date < serverToday ? addDays(date, 1) : null;
+  const next = date < today ? addDays(date, 1) : null;
   const navButton =
     "inline-flex min-h-12 min-w-12 items-center gap-1 rounded-full px-3 text-sm font-medium text-stone transition-colors hover:bg-mist hover:text-charcoal disabled:opacity-50";
 
@@ -67,15 +47,15 @@ export default function DayHeader({
       <div role="group" aria-label={t.today.dateNavLabel} className="-mx-3 flex items-center justify-between gap-1">
         <button type="button" className={navButton} onClick={() => onSelectDate(prev)} disabled={disabled}>
           <Chevron direction="left" />
-          <span>{relativeDayLabel(t, locale, prev, serverToday)}</span>
+          <span>{relativeDayLabel(t, locale, prev, today)}</span>
         </button>
         <p aria-live="polite" className="text-center text-[0.95rem] font-medium text-charcoal">
-          {relativeDayLabel(t, locale, date, serverToday)}
+          {relativeDayLabel(t, locale, date, today)}
           <span className="text-stone"> · {formatIsoDate(date, locale)}</span>
         </p>
         {next ? (
           <button type="button" className={navButton} onClick={() => onSelectDate(next)} disabled={disabled}>
-            <span>{relativeDayLabel(t, locale, next, serverToday)}</span>
+            <span>{relativeDayLabel(t, locale, next, today)}</span>
             <Chevron direction="right" />
           </button>
         ) : (

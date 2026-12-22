@@ -1,22 +1,11 @@
 "use client";
 
-import { isRegimenActiveOn } from "@/lib/domain/regimens";
 import type { IsoDate, Regimen } from "@/lib/domain/types";
 import type { Dictionary, Locale } from "@/lib/i18n/strings";
 import { formatIsoDate } from "../format";
+import { sortRegimens } from "./regimenHelpers";
 
 const LONG_DATE = { year: "numeric", month: "short", day: "numeric" } as const;
-
-/** Active regimens first (newest start first), then closed ones (latest end first). */
-export function sortRegimens(regimens: readonly Regimen[], today: IsoDate): Regimen[] {
-  const active = regimens.filter((r) => isRegimenActiveOn(r, today) || (r.endedAt === null && r.startedAt > today));
-  const closed = regimens.filter((r) => !active.includes(r));
-  active.sort((a, b) => b.startedAt.localeCompare(a.startedAt) || a.label.localeCompare(b.label));
-  closed.sort(
-    (a, b) => (b.endedAt ?? "").localeCompare(a.endedAt ?? "") || b.startedAt.localeCompare(a.startedAt),
-  );
-  return [...active, ...closed];
-}
 
 /** Every regimen with its dates, clinic and tags; each row has an Edit button (no delete). */
 export default function RegimenList({
