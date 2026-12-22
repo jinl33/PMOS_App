@@ -142,7 +142,13 @@ describe("POST /api/push/subscribe", () => {
     "https://[::ffff:127.0.0.1]/push",
     "https://[::ffff:192.168.1.1]/push",
     "http://fcm.googleapis.com/fcm/send/abc",
-  ])("rejects SSRF-prone endpoint %s with 400 and stores nothing", async (endpoint) => {
+    // Public hosts that are not allowlisted Web Push services (owner rule, M4).
+    "https://push.example.com/endpoint",
+    "https://wns2-par02p.notify.windows.com/w/?token=x",
+    "https://8.8.8.8/push",
+    "https://fcm.googleapis.com.evil.example/push",
+    "https://fcm.googleapis.com:8443/fcm/send/abc",
+  ])("rejects SSRF-prone or non-allowlisted endpoint %s with 400 and stores nothing", async (endpoint) => {
     await expectApiError(await post({ subscription: subscription(endpoint) }), 400, "validation_error");
     expect((await getPool().query("SELECT count(*)::int AS n FROM push_subscriptions")).rows[0].n).toBe(0);
   });

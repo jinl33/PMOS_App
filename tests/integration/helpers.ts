@@ -11,7 +11,7 @@ import { NextRequest } from "next/server";
 import { expect, vi } from "vitest";
 import { getPool } from "@/db";
 import { buildScenario, type ScenarioName } from "@/db/scenarios";
-import { createSessionToken, SESSION_COOKIE_NAME } from "@/lib/auth/session";
+import { createSessionToken, sessionCookieName } from "@/lib/auth/session";
 import type { IsoDate } from "@/lib/domain/types";
 
 export const BASE_URL = "http://localhost:3000";
@@ -61,7 +61,7 @@ let cachedCookie: { userId: string; value: string } | null = null;
 
 export async function sessionCookie(): Promise<string> {
   if (!cachedCookie || cachedCookie.userId !== USER) {
-    cachedCookie = { userId: USER, value: `${SESSION_COOKIE_NAME}=${await createSessionToken(USER)}` };
+    cachedCookie = { userId: USER, value: `${sessionCookieName()}=${await createSessionToken(USER)}` };
   }
   return cachedCookie.value;
 }

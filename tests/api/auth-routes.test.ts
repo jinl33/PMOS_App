@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { POST as login } from "@/app/api/auth/login/route";
 import { POST as logout } from "@/app/api/auth/logout/route";
 import { GET as today } from "@/app/api/today/route";
-import { createSessionToken, SESSION_COOKIE_NAME, verifySessionToken } from "@/lib/auth/session";
+import { createSessionToken, sessionCookieName, verifySessionToken } from "@/lib/auth/session";
 import { TodayResponseSchema, type Regimen } from "@/lib/domain/types";
 import { getLog, listLogsUpTo, listRegimens } from "@/lib/server/repo";
 import { HOST, jsonRequest, makeRequest, PASSCODE, SHORTCUT_TOKEN, stubAuthEnv, USER } from "./helpers";
@@ -19,7 +19,7 @@ let cookie: string;
 
 beforeEach(async () => {
   stubAuthEnv();
-  cookie = `${SESSION_COOKIE_NAME}=${await createSessionToken(USER)}`;
+  cookie = `${sessionCookieName()}=${await createSessionToken(USER)}`;
 });
 
 afterEach(() => {
@@ -29,7 +29,7 @@ afterEach(() => {
 
 function sessionCookieFrom(res: Response): { header: string; value: string } {
   const header = res.headers.get("set-cookie") ?? "";
-  const match = new RegExp(`${SESSION_COOKIE_NAME}=([^;]*)`).exec(header);
+  const match = new RegExp(`${sessionCookieName()}=([^;]*)`).exec(header);
   return { header, value: match?.[1] ?? "" };
 }
 
@@ -61,11 +61,24 @@ describe("POST /api/auth/login", () => {
     await expect(verifySessionToken(decodeURIComponent(value))).resolves.toEqual({ userId: USER });
   });
 
-  it("sets Secure on the cookie when NODE_ENV=production", async () => {
+  it("production: sets __Host-pmos_session with Secure, Path=/ and no Domain", async () => {
     vi.stubEnv("NODE_ENV", "production");
     const res = await login(jsonRequest("/api/auth/login", { passcode: PASSCODE }));
     expect(res.status).toBe(200);
-    expect(sessionCookieFrom(res).header).toMatch(/;\s*Secure/i);
+    const header = res.headers.get("set-cookie") ?? "";
+    expect(header).toMatch(/^__Host-pmos_session=/);
+    expect(header).toMatch(/;\s*Secure/i);
+    expect(header).toMatch(/;\s*Path=\/(;|$)/);
+    expect(header).not.toMatch(/Domain=/i);
+    expect(header).toMatch(/HttpOnly/i);
+    const value = /^__Host-pmos_session=([^;]*)/.exec(header)?.[1] ?? "";
+    await expect(verifySessionToken(decodeURIComponent(value))).resolves.toEqual({ userId: USER });
+  });
+
+  it("outside production: sets pmos_session (no __Host- prefix)", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    const res = await login(jsonRequest("/api/auth/login", { passcode: PASSCODE }));
+    expect(res.headers.get("set-cookie") ?? "").toMatch(/^pmos_session=/);
   });
 
   it("treats the published placeholder passcode as misconfiguration (500), even when submitted", async () => {
@@ -144,6 +157,25 @@ describe("POST /api/auth/logout", () => {
     expect(header).toMatch(/Max-Age=0/);
     expect(header).toMatch(/HttpOnly/i);
     expect(header).toMatch(/Path=\//);
+  });
+
+  it("production: clears __Host-pmos_session with the same Secure / Path=/ attributes", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const prodCookie = `__Host-pmos_session=${await createSessionToken(USER)}`;
+    const res = await logout(makeRequest("/api/auth/logout", { method: "POST", cookie: prodCookie, sameOrigin: true }));
+    expect(res.status).toBe(200);
+    const header = res.headers.get("set-cookie") ?? "";
+    expect(header).toMatch(/^__Host-pmos_session=;/);
+    expect(header).toMatch(/Max-Age=0/);
+    expect(header).toMatch(/;\s*Secure/i);
+    expect(header).toMatch(/;\s*Path=\/(;|$)/);
+    expect(header).not.toMatch(/Domain=/i);
+  });
+
+  it("production: the plain pmos_session cookie is not a session (401)", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const res = await logout(makeRequest("/api/auth/logout", { method: "POST", cookie, sameOrigin: true }));
+    await expectApiError(res, 401, "unauthorized");
   });
 
   it("returns 401 without a cookie", async () => {

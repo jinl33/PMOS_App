@@ -15,7 +15,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import {
   isBearerAllowedRoute,
-  SESSION_COOKIE_NAME,
+  sessionCookieName,
   unauthorizedResponse,
   verifyBearer,
   verifySessionToken,
@@ -27,7 +27,7 @@ const PUBLIC_API_PATHS = new Set(["/api/auth/login", "/api/health"]);
 const LOGIN_PATH = "/login";
 
 async function hasValidSession(request: NextRequest): Promise<boolean> {
-  const token = request.cookies.get(SESSION_COOKIE_NAME)?.value;
+  const token = request.cookies.get(sessionCookieName())?.value;
   if (!token) return false;
   return (await verifySessionToken(token)) !== null;
 }

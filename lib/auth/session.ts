@@ -11,7 +11,24 @@ import { z } from "zod";
 import type { ApiError } from "../domain/types";
 import { getOriginEnv, getSessionEnv, getShortcutEnv } from "../server/env";
 
-export const SESSION_COOKIE_NAME = "pmos_session";
+/** Session cookie name outside production (plain http dev server, Vitest). */
+export const DEV_SESSION_COOKIE_NAME = "pmos_session";
+/**
+ * Production session cookie name. The `__Host-` prefix makes browsers accept it
+ * only with Secure, Path=/ and no Domain attribute (see sessionCookieOptions).
+ */
+export const PROD_SESSION_COOKIE_NAME = "__Host-pmos_session";
+
+const isProduction = () => process.env.NODE_ENV === "production";
+
+/**
+ * The session cookie name for this process: `__Host-pmos_session` when
+ * NODE_ENV is "production", otherwise `pmos_session`. Every reader and writer
+ * (login, logout, requireUser/getCurrentUserId, proxy.ts, requirePageUser) uses it.
+ */
+export function sessionCookieName(): string {
+  return isProduction() ? PROD_SESSION_COOKIE_NAME : DEV_SESSION_COOKIE_NAME;
+}
 export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 2592000
 /** Tolerated clock skew for a token's iat. */
 const IAT_SKEW_SECONDS = 300;
@@ -175,12 +192,16 @@ export async function verifySessionToken(
   return { userId: DEFAULT_USER_ID };
 }
 
-/** Attributes for the session cookie (pass to NextResponse.cookies.set). */
+/**
+ * Attributes for the session cookie (pass to NextResponse.cookies.set with
+ * sessionCookieName()). Never sets Domain; Path is always "/"; Secure in
+ * production, as the `__Host-` prefix requires.
+ */
 export function sessionCookieOptions() {
   return {
     httpOnly: true,
     sameSite: "lax" as const,
-    secure: process.env.NODE_ENV === "production",
+    secure: isProduction(),
     path: "/",
     maxAge: SESSION_MAX_AGE_SECONDS,
   };
@@ -212,7 +233,7 @@ function readCookie(request: Request, name: string): string | null {
  * Cookie only; bearer tokens are handled by requireUser().
  */
 export async function getCurrentUserId(request: Request): Promise<string | null> {
-  const token = readCookie(request, SESSION_COOKIE_NAME);
+  const token = readCookie(request, sessionCookieName());
   if (!token) return null;
   const session = await verifySessionToken(token);
   return session?.userId ?? null;

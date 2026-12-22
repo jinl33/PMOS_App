@@ -2,13 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   constantTimeEqual,
   createSessionToken,
+  DEV_SESSION_COOKIE_NAME,
   forbiddenResponse,
+  getCurrentUserId,
   isBearerAllowedRoute,
   isCsrfCheckedMethod,
   isSameOriginRequest,
+  PROD_SESSION_COOKIE_NAME,
   requireUser,
-  SESSION_COOKIE_NAME,
   SESSION_MAX_AGE_SECONDS,
+  sessionCookieName,
   sessionCookieOptions,
   verifyBearer,
   verifySessionToken,
@@ -250,9 +253,44 @@ describe("sessionCookieOptions", () => {
     });
   });
 
-  it("is Secure in production", () => {
+  it("is Secure in production, with Path=/ and no Domain (the __Host- prefix rules)", () => {
     vi.stubEnv("NODE_ENV", "production");
-    expect(sessionCookieOptions().secure).toBe(true);
+    const options = sessionCookieOptions();
+    expect(options.secure).toBe(true);
+    expect(options.path).toBe("/");
+    expect(options).not.toHaveProperty("domain");
+  });
+});
+
+describe("sessionCookieName (M4: __Host- prefix in production)", () => {
+  it.each([
+    ["production", "__Host-pmos_session"],
+    ["development", "pmos_session"],
+    ["test", "pmos_session"],
+  ])("NODE_ENV=%s → %s", (mode, name) => {
+    vi.stubEnv("NODE_ENV", mode);
+    expect(sessionCookieName()).toBe(name);
+  });
+
+  it("exports both names as constants", () => {
+    expect(PROD_SESSION_COOKIE_NAME).toBe("__Host-pmos_session");
+    expect(DEV_SESSION_COOKIE_NAME).toBe("pmos_session");
+  });
+
+  it("production reads ONLY __Host-pmos_session; the plain name is ignored", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const token = await createSessionToken(USER);
+    await expect(getCurrentUserId(request("/api/today", { cookie: `__Host-pmos_session=${token}` }))).resolves.toBe(USER);
+    await expect(getCurrentUserId(request("/api/today", { cookie: `pmos_session=${token}` }))).resolves.toBeNull();
+    const viaRequire = await requireUser(request("/api/today", { cookie: `pmos_session=${token}` }));
+    expect(viaRequire.ok).toBe(false);
+  });
+
+  it("outside production reads ONLY pmos_session; __Host-pmos_session is ignored", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    const token = await createSessionToken(USER);
+    await expect(getCurrentUserId(request("/api/today", { cookie: `pmos_session=${token}` }))).resolves.toBe(USER);
+    await expect(getCurrentUserId(request("/api/today", { cookie: `__Host-pmos_session=${token}` }))).resolves.toBeNull();
   });
 });
 
@@ -391,7 +429,7 @@ describe("requireUser", () => {
 
   it("accepts a valid session cookie", async () => {
     const token = await createSessionToken(USER);
-    const result = await requireUser(request("/api/today", { cookie: `other=1; ${SESSION_COOKIE_NAME}=${token}` }));
+    const result = await requireUser(request("/api/today", { cookie: `other=1; ${sessionCookieName()}=${token}` }));
     expect(result).toEqual({ ok: true, userId: USER, via: "cookie" });
   });
 
@@ -400,7 +438,7 @@ describe("requireUser", () => {
     const result = await requireUser(
       request("/api/logs/2026-12-01", {
         method: "PUT",
-        cookie: `${SESSION_COOKIE_NAME}=${token}`,
+        cookie: `${sessionCookieName()}=${token}`,
         authorization: bearer,
         headers: SAME_ORIGIN,
       }),
@@ -412,7 +450,7 @@ describe("requireUser", () => {
   it("falls back to a valid bearer when a cookie write fails the same-origin check", async () => {
     const token = await createSessionToken(USER);
     const result = await requireUser(
-      request("/api/logs/2026-12-01", { method: "PUT", cookie: `${SESSION_COOKIE_NAME}=${token}`, authorization: bearer }),
+      request("/api/logs/2026-12-01", { method: "PUT", cookie: `${sessionCookieName()}=${token}`, authorization: bearer }),
       { allowBearer: true },
     );
     expect(result).toEqual({ ok: true, userId: USER, via: "bearer" });
@@ -453,16 +491,16 @@ describe("requireUser", () => {
     await expect401(await requireUser(request("/api/today")));
 
     const token = await createSessionToken(USER);
-    await expect401(await requireUser(request("/api/today", { cookie: `${SESSION_COOKIE_NAME}=${token}x` })));
-    await expect401(await requireUser(request("/api/today", { cookie: `not_${SESSION_COOKIE_NAME}=${token}` })));
+    await expect401(await requireUser(request("/api/today", { cookie: `${sessionCookieName()}=${token}x` })));
+    await expect401(await requireUser(request("/api/today", { cookie: `not_${sessionCookieName()}=${token}` })));
 
     vi.stubEnv("SESSION_SECRET", SECRET_B);
-    await expect401(await requireUser(request("/api/today", { cookie: `${SESSION_COOKIE_NAME}=${token}` })));
+    await expect401(await requireUser(request("/api/today", { cookie: `${sessionCookieName()}=${token}` })));
   });
 });
 
 describe("CSRF same-origin check (SPEC §6)", () => {
-  const cookieFor = async () => `${SESSION_COOKIE_NAME}=${await createSessionToken(USER)}`;
+  const cookieFor = async () => `${sessionCookieName()}=${await createSessionToken(USER)}`;
   const bearer = `Bearer ${SHORTCUT_TOKEN}`;
 
   async function expect403(result: Awaited<ReturnType<typeof requireUser>>) {

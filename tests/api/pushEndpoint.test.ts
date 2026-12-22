@@ -1,20 +1,57 @@
 import { describe, expect, it } from "vitest";
-import { checkPushEndpoint, parseIpv6 } from "@/app/api/_lib/pushEndpoint";
+import { checkPushEndpoint, isAllowedPushHost, parseIpv6 } from "@/app/api/_lib/pushEndpoint";
 
-describe("checkPushEndpoint: allowed", () => {
+describe("checkPushEndpoint: allowed (allowlisted Web Push services only)", () => {
   it.each([
     "https://fcm.googleapis.com/fcm/send/abc:def",
+    "https://FCM.GoogleAPIs.com/fcm/send/abc",
+    "https://fcm.googleapis.com./fcm/send/abc",
+    "https://fcm.googleapis.com:443/fcm/send/abc",
     "https://updates.push.services.mozilla.com/wpush/v2/gAAAA",
     "https://web.push.apple.com/QGv1",
-    "https://wns2-par02p.notify.windows.com/w/?token=x",
-    "https://push.example.com:8443/endpoint",
-    "https://8.8.8.8/x",
-    "https://172.32.0.1/x",
-    "https://100.128.0.1/x",
-    "https://[2001:4860:4860::8888]/x",
-    "https://[::ffff:8.8.8.8]/x",
+    "https://api.push.apple.com/3/device/x",
   ])("%s", (endpoint) => {
     expect(checkPushEndpoint(endpoint)).toEqual({ ok: true });
+  });
+});
+
+describe("checkPushEndpoint: rejected (not an allowlisted push service)", () => {
+  it.each([
+    ["Windows WNS", "https://wns2-par02p.notify.windows.com/w/?token=x"],
+    ["arbitrary public host", "https://push.example.com/endpoint"],
+    ["bare push.apple.com", "https://push.apple.com/x"],
+    ["suffix lookalike", "https://evilpush.apple.com/x"],
+    ["allowlisted name as a subdomain", "https://fcm.googleapis.com.evil.example/x"],
+    ["subdomain of fcm", "https://x.fcm.googleapis.com/x"],
+    ["other mozilla host", "https://push.services.mozilla.com/x"],
+    ["non-default port", "https://fcm.googleapis.com:8443/fcm/send/abc"],
+    ["public IPv4", "https://8.8.8.8/x"],
+    ["public IPv4 outside 172.16/12", "https://172.32.0.1/x"],
+    ["public IPv4 outside CGNAT", "https://100.128.0.1/x"],
+    ["public IPv6", "https://[2001:4860:4860::8888]/x"],
+    ["IPv4-mapped public", "https://[::ffff:8.8.8.8]/x"],
+  ])("%s", (_label, endpoint) => {
+    const result = checkPushEndpoint(endpoint);
+    expect(result.ok).toBe(false);
+    expect(result).toEqual({ ok: false, reason: expect.stringMatching(/push service|default https port/) });
+  });
+});
+
+describe("isAllowedPushHost", () => {
+  it.each([
+    ["fcm.googleapis.com", true],
+    ["FCM.GOOGLEAPIS.COM", true],
+    ["fcm.googleapis.com..", true],
+    ["updates.push.services.mozilla.com", true],
+    ["web.push.apple.com", true],
+    ["a.b.push.apple.com", true],
+    ["push.apple.com", false],
+    ["apple.com", false],
+    ["googleapis.com", false],
+    ["fcm.googleapis.com.example", false],
+    ["", false],
+  ])("%s → %s", (host, expected) => {
+    expect(isAllowedPushHost(host)).toBe(expected);
   });
 });
 
@@ -68,6 +105,19 @@ describe("checkPushEndpoint: rejected (SSRF)", () => {
   ])("%s", (_label, endpoint) => {
     const result = checkPushEndpoint(endpoint);
     expect(result.ok).toBe(false);
+  });
+
+  it("private/loopback checks still run first (specific reasons, not the allowlist message)", () => {
+    expect(checkPushEndpoint("https://127.0.0.1/x")).toEqual({ ok: false, reason: "endpoint host is not a public address" });
+    expect(checkPushEndpoint("https://[::1]/x")).toEqual({ ok: false, reason: "endpoint host is not a public address" });
+    expect(checkPushEndpoint("https://printer.local/x")).toEqual({
+      ok: false,
+      reason: "endpoint host is not a public host name",
+    });
+    expect(checkPushEndpoint("https://user:pass@fcm.googleapis.com/x")).toEqual({
+      ok: false,
+      reason: "endpoint must not contain credentials",
+    });
   });
 });
 

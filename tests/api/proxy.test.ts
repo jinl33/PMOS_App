@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createSessionToken, SESSION_COOKIE_NAME } from "@/lib/auth/session";
+import { createSessionToken, sessionCookieName } from "@/lib/auth/session";
 import { proxy } from "@/proxy";
 import { isPassThrough, makeRequest, ORIGIN, SHORTCUT_TOKEN, stubAuthEnv, USER } from "./helpers";
 
@@ -7,7 +7,7 @@ let cookie: string;
 
 beforeEach(async () => {
   stubAuthEnv();
-  cookie = `${SESSION_COOKIE_NAME}=${await createSessionToken(USER)}`;
+  cookie = `${sessionCookieName()}=${await createSessionToken(USER)}`;
 });
 
 afterEach(() => {
@@ -21,6 +21,25 @@ async function expect401Json(res: Response) {
   expect(res.headers.get("content-type")).toMatch(/application\/json/);
   await expect(res.json()).resolves.toEqual({ error: { code: "unauthorized", message: expect.any(String) } });
 }
+
+describe("proxy: session cookie name by NODE_ENV (M4 __Host- prefix)", () => {
+  it("production: __Host-pmos_session passes; plain pmos_session does not", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const token = await createSessionToken(USER);
+    expect(isPassThrough(await proxy(makeRequest("/api/today", { cookie: `__Host-pmos_session=${token}` })))).toBe(true);
+    expect((await proxy(makeRequest("/api/today", { cookie: `pmos_session=${token}` }))).status).toBe(401);
+    const page = await proxy(makeRequest("/timeline", { cookie: `pmos_session=${token}` }));
+    expect(page.status).toBe(307);
+    expect(isPassThrough(await proxy(makeRequest("/timeline", { cookie: `__Host-pmos_session=${token}` })))).toBe(true);
+  });
+
+  it("outside production: pmos_session passes; __Host-pmos_session does not", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    const token = await createSessionToken(USER);
+    expect(isPassThrough(await proxy(makeRequest("/api/today", { cookie: `pmos_session=${token}` })))).toBe(true);
+    expect((await proxy(makeRequest("/api/today", { cookie: `__Host-pmos_session=${token}` }))).status).toBe(401);
+  });
+});
 
 describe("proxy: /api/*", () => {
   it("rejects unauthenticated GET /api/today with 401 JSON", async () => {

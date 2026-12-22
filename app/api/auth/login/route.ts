@@ -1,5 +1,5 @@
 import type { NextRequest } from "next/server";
-import { constantTimeEqual, createSessionToken, SESSION_COOKIE_NAME, sessionCookieOptions } from "@/lib/auth/session";
+import { constantTimeEqual, createSessionToken, sessionCookieName, sessionCookieOptions } from "@/lib/auth/session";
 import { LoginRequestSchema, type OkResponse } from "@/lib/domain/types";
 import { getSessionEnv } from "@/lib/server/env";
 import { jsonError, jsonOk, parseJsonBody, withApiErrors } from "../../_lib/http";
@@ -46,6 +46,6 @@ export const POST = withApiErrors("auth/login", async (request: NextRequest) => 
   }
 
   const response = jsonOk<OkResponse>({ ok: true });
-  response.cookies.set(SESSION_COOKIE_NAME, await createSessionToken(DEFAULT_USER_ID), sessionCookieOptions());
+  response.cookies.set(sessionCookieName(), await createSessionToken(DEFAULT_USER_ID), sessionCookieOptions());
   return response;
 });

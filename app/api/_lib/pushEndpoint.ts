@@ -11,13 +11,31 @@
  *   that embeds a blocked IPv4: ::/96 (incl. :: and ::1), ::ffff:0:0/96
  *   (IPv4-mapped), 64:ff9b::/96 (NAT64).
  * - URLs with userinfo (user:pass@).
- * Hostnames that merely RESOLVE to private addresses are not detected here; the
- * M4 sender must not follow redirects and should allowlist known push services.
+ * Then (owner rule, AGENTS.md "M4 working rules") only known Web Push services
+ * pass: `*.push.apple.com`, `fcm.googleapis.com`, `updates.push.services.mozilla.com`,
+ * on the default https port. IP literals and every other host are rejected.
+ * V1 has no push sender; any future sender must refuse redirects and apply
+ * isAllowedPushHost() to every URL it contacts.
  */
 
 export type PushEndpointCheck = { ok: true } | { ok: false; reason: string };
 
 const BLOCKED_NAME_SUFFIXES = [".localhost", ".local", ".internal"] as const;
+
+/** Exact push-service hosts. */
+const PUSH_SERVICE_HOSTS = new Set(["fcm.googleapis.com", "updates.push.services.mozilla.com"]);
+/** Push-service host suffixes (subdomains only; the bare suffix host is not a push endpoint). */
+const PUSH_SERVICE_SUFFIXES = [".push.apple.com"] as const;
+
+/**
+ * True when `hostname` (case-insensitive, trailing dots ignored) is an
+ * allowlisted Web Push service: `*.push.apple.com`, `fcm.googleapis.com`, or
+ * `updates.push.services.mozilla.com`.
+ */
+export function isAllowedPushHost(hostname: string): boolean {
+  const name = hostname.toLowerCase().replace(/\.+$/, "");
+  return PUSH_SERVICE_HOSTS.has(name) || PUSH_SERVICE_SUFFIXES.some((suffix) => name.endsWith(suffix));
+}
 
 /** [network, prefixLength] in 32-bit unsigned form. */
 const BLOCKED_IPV4: ReadonlyArray<readonly [number, number]> = [
@@ -122,13 +140,15 @@ export function checkPushEndpoint(endpoint: string): PushEndpointCheck {
   if (hostname.startsWith("[") && hostname.endsWith("]")) {
     const groups = parseIpv6(hostname.slice(1, -1));
     if (groups === null || isBlockedIpv6(groups)) return { ok: false, reason: "endpoint host is not a public address" };
-    return { ok: true };
+    return { ok: false, reason: "endpoint host is not a supported push service" };
   }
 
   const name = hostname.replace(/\.+$/, "");
   const v4 = parseIpv4(name);
   if (v4 !== null) {
-    return isBlockedIpv4(v4) ? { ok: false, reason: "endpoint host is not a public address" } : { ok: true };
+    return isBlockedIpv4(v4)
+      ? { ok: false, reason: "endpoint host is not a public address" }
+      : { ok: false, reason: "endpoint host is not a supported push service" };
   }
   if (
     name === "" ||
@@ -138,5 +158,7 @@ export function checkPushEndpoint(endpoint: string): PushEndpointCheck {
   ) {
     return { ok: false, reason: "endpoint host is not a public host name" };
   }
+  if (!isAllowedPushHost(name)) return { ok: false, reason: "endpoint host is not a supported push service" };
+  if (url.port !== "") return { ok: false, reason: "endpoint must use the default https port" };
   return { ok: true };
 }
