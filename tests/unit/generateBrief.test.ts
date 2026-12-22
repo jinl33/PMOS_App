@@ -3,22 +3,27 @@ import { buildScenario, SYNTHETIC_CLINIC_NAME, SYNTHETIC_PHONE } from "@/db/scen
 import {
   BRIEF_TEMPLATES,
   CLOSINGS,
+  cuedThemes,
   ENERGY_LEANINGS,
+  energyLeaning,
+  NOTE_THEME_CUES,
   NOTE_THEMES,
   renderObservation,
   subjectParticle,
   topicParticle,
+  TREND_CLEAR,
   TREND_DIRECTIONS,
   TREND_MARKERS,
   trendChoice,
+  trendStrength,
   type BriefSelection,
-  type Observation,
+  type ResolvedObservation,
 } from "@/lib/ai/briefText";
 import {
   BRIEF_JSON_SCHEMA,
   BRIEF_PROMPT_VERSION,
   BRIEF_SYSTEM_PROMPTS,
-  briefChoices,
+  briefJsonSchemaFor,
   BriefSelectionSchema,
   composeFallbackBrief,
   fallbackNarrative,
@@ -32,8 +37,8 @@ import {
   renderClinicHeaderMd,
   renderNarrative,
   RENDERED_WEEKLY_MAX_SENTENCES,
+  resolveSelection,
   runBrief,
-  selectionMatchesPayload,
   type BriefChoices,
   type BriefFallbackReason,
   type BriefKind,
@@ -239,11 +244,11 @@ const payloadOf = (p: PreparedBrief) => JSON.parse(p.payload.json) as BriefPaylo
 const allowance = (numbers: number[], names: string[] = []): NarrativeAllowance => ({ numbers: new Set(numbers), names });
 /** What a fallback template may state: the two counts it renders. */
 const templateAllowance = (s: WindowStats) => allowance([s.daysLogged, s.totalDaysInWindow]);
-/** The selections, prepared payload and rendered text of one successful run. */
-const choicesOf = (p: PreparedBrief): BriefChoices => {
-  const c = briefChoices(p.payload);
-  if (c === null) throw new Error("expected a v5 payload");
-  return c;
+/** Resolves a selection that must pass the cross-check. */
+const resolved = (selection: BriefSelection, c: BriefChoices) => {
+  const r = resolveSelection(selection, c);
+  if (r === null) throw new Error("expected the selection to resolve");
+  return r;
 };
 
 function spyProvider(impl: (req: LlmJsonRequest) => Promise<unknown>): LlmProvider & { calls: LlmJsonRequest[] } {
@@ -275,9 +280,9 @@ describe("brief prompts and schema", () => {
       '{"observations": [1 to 3 items], "closing": optional, one of choices.closings}',
       '{"kind": "trend", "marker": one of choices.markers, "direction": "more_often" | "less_often" | "about_the_same"}',
       '"more_often" when rateDelta >= 0.05, "less_often" when rateDelta <= -0.05, otherwise "about_the_same"',
-      '{"kind": "energy", "leaning": "low" | "steady" | "good"}',
-      "the leaning must be the largest energyDistribution count (any of the tied largest)",
-      '{"kind": "note_theme", "theme": one of choices.themes}',
+      '{"kind": "energy", "leaning": the single value in choices.energyLeanings}',
+      "offered only when one energyDistribution count is strictly larger than the other two; on a tie the list is empty, so skip energy.",
+      '{"kind": "note_theme", "theme": one of choices.themes}: only themes the snippets mention are offered',
       '{"kind": "supplement_logged", "name": one of choices.supplementNames, copied exactly}',
       "Never select the same marker, theme or name twice, and add no other fields.",
     ]) {
@@ -328,6 +333,31 @@ describe("brief prompts and schema", () => {
     expect(FALLBACK_MODEL_USED).toBe("fallback-template");
   });
 
+  it("each request narrows the schema to the prepared choices (N5); a kind with nothing to offer leaves the anyOf", () => {
+    const str = (values: readonly string[]) => ({ type: "string", enum: [...values] });
+    const prepared = prepareBrief(baseInput());
+    type Narrowed = { properties: { observations: { items: { anyOf: Array<{ properties: Record<string, unknown> }> } } } };
+    const branches = (c: BriefChoices) => (briefJsonSchemaFor(c) as Narrowed).properties.observations.items.anyOf.map((b) => b.properties);
+    expect(branches(prepared.choices)).toEqual([
+      { kind: str(["trend"]), marker: str(["coldHandsFeet", "lowerAbdomenCold", "digestionGood", "sleepGood", "bloating"]), direction: str(TREND_DIRECTIONS) },
+      { kind: str(["energy"]), leaning: str(["steady"]) },
+      { kind: str(["note_theme"]), theme: str(["lower_energy", "everyday_moments"]) },
+      { kind: str(["supplement_logged"]), name: str(["Inositol", "Vitamin D"]) },
+    ]);
+    // Same envelope as the contract shape.
+    expect({ ...briefJsonSchemaFor(prepared.choices), properties: {} }).toEqual({ ...BRIEF_JSON_SCHEMA, properties: {} });
+    const none: BriefChoices = {
+      rateDelta: { coldHandsFeet: null, lowerAbdomenCold: null, digestionGood: null, sleepGood: null, bloating: null, pelvicTwinge: null },
+      energyLeaning: null,
+      themes: [],
+      supplements: [{ name: "Inositol", display: "Inositol" }],
+    };
+    expect(branches(none)).toEqual([{ kind: str(["supplement_logged"]), name: str(["Inositol"]) }]);
+    expect(branches({ ...none, supplements: [], themes: ["everyday_moments"] })).toEqual([{ kind: str(["note_theme"]), theme: str(["everyday_moments"]) }]);
+    // Enums survive the Ollama conversion of a narrowed schema too.
+    expect(toStandardJsonSchema(briefJsonSchemaFor(none))).toEqual(briefJsonSchemaFor(none));
+  });
+
   it("enums survive toStandardJsonSchema (Ollama format), including inside anyOf", () => {
     const standard = toStandardJsonSchema(BRIEF_JSON_SCHEMA) as {
       properties: { observations: { items: { anyOf: Array<{ properties: Record<string, { type: unknown; enum?: string[] }> }> } }; closing: { enum: string[] } };
@@ -362,7 +392,7 @@ describe("brief prompts and schema", () => {
       "gentle_movement",
       "everyday_moments",
     ]);
-    expect([...CLOSINGS]).toEqual(["thank_you", "gentle_pace", "be_gentle"]);
+    expect([...CLOSINGS]).toEqual(["thank_you", "rest_well", "be_gentle"]);
     expect([...TREND_DIRECTIONS]).toEqual(["more_often", "less_often", "about_the_same"]);
     expect([...ENERGY_LEANINGS]).toEqual(["low", "steady", "good"]);
     for (const theme of NOTE_THEMES) expect(theme).not.toMatch(/cycle|period|bleed|pregnan|ovulat|fertil|symptom|pain|diagnos/iu);
@@ -437,25 +467,44 @@ describe("prepareBrief payload", () => {
     expect(prepareBrief(baseInput({ kind, stats: { ...s, daysLogged: 21 }, notes: [] })).inputDigest).not.toBe(prepared.inputDigest);
   });
 
-  it("offers the allowed enums: markers, directions, energy leanings, themes, closings and the window's supplement names", () => {
-    const sent = payloadOf(prepareBrief(baseInput({ notes: [] })));
-    expect(sent.choices).toEqual({
-      markers: [...TREND_MARKERS],
+  it("offers only what can pass the cross-check: known markers, the strict energy top, cued themes, offered names", () => {
+    const prepared = prepareBrief(baseInput());
+    expect(payloadOf(prepared).choices).toEqual({
+      // pelvicTwinge has a null rateDelta.
+      markers: ["coldHandsFeet", "lowerAbdomenCold", "digestionGood", "sleepGood", "bloating"],
       directions: [...TREND_DIRECTIONS],
-      energyLeanings: [...ENERGY_LEANINGS],
-      themes: [...NOTE_THEMES],
+      energyLeanings: ["steady"],
+      // "아침 한약만 먹음, 오후에 좀 피곤함" cues lower_energy; the spotting note is dropped.
+      themes: ["lower_energy", "everyday_moments"],
       supplementNames: ["Inositol", "Vitamin D"],
       closings: [...CLOSINGS],
     });
+    // The server-side choices mirror the payload, plus the display names.
+    expect(prepared.choices).toEqual({
+      rateDelta: stats().constitutionalTrends.rateDelta,
+      energyLeaning: "steady",
+      themes: ["lower_energy", "everyday_moments"],
+      supplements: [
+        { name: "Inositol", display: "Inositol" },
+        { name: "Vitamin D", display: "Vitamin D" },
+      ],
+    });
+    // A tie offers no energy; no snippets offer no theme.
+    const tied = prepareBrief(baseInput({ stats: stats({ energyDistribution: { low: 4, steady: 1, good: 4 } }), notes: [] }));
+    expect(payloadOf(tied).choices).toMatchObject({ energyLeanings: [], themes: [] });
+    expect(tied.choices).toMatchObject({ energyLeaning: null, themes: [] });
   });
 
-  it("supplement names: sanitized, distinct and sorted; names whose sentence would fail the guard are never offered", () => {
+  it("supplement names: sanitized for the LLM, raw (cleaned) for display; distinct, sorted; names failing the guard are never offered", () => {
     const s = stats({
       supplementDays: [
         { name: "Vitamin D", days: 2 },
         { name: `${SYNTHETIC_CLINIC_NAME} 처방 ${SYNTHETIC_PHONE}`, days: 1 },
         { name: "Inositol", days: 12 },
         { name: "Inositol ", days: 1 },
+        { name: " Vitamin \t D ", days: 1 },
+        { name: "Magnesium <glycinate>", days: 2 },
+        { name: "<>", days: 1 },
         { name: "Prenatal multi", days: 3 },
         { name: "Folate 12/3", days: 1 },
         { name: "임신 준비 영양제", days: 1 },
@@ -465,8 +514,17 @@ describe("prepareBrief payload", () => {
     });
     for (const language of LANGUAGES) {
       const prepared = prepareBrief(baseInput({ language, stats: s, notes: [] }));
-      expect(payloadOf(prepared).choices.supplementNames).toEqual(["Inositol", "Vitamin D", "[clinic] 처방 [phone]"]);
+      // N3: inner whitespace collapses, so "Vitamin \t D" is the same offered name.
+      expect(payloadOf(prepared).choices.supplementNames).toEqual(["Inositol", "Magnesium <glycinate>", "Vitamin D", "[clinic] 처방 [phone]"]);
+      // N2: the display name is the user's own, without "<" / ">" and never a placeholder.
+      expect(prepared.choices.supplements).toEqual([
+        { name: "Inositol", display: "Inositol" },
+        { name: "Magnesium <glycinate>", display: "Magnesium glycinate" },
+        { name: "Vitamin D", display: "Vitamin D" },
+        { name: "[clinic] 처방 [phone]", display: `${SYNTHETIC_CLINIC_NAME} 처방 ${SYNTHETIC_PHONE}` },
+      ]);
       expect(prepared.payload.json).not.toMatch(/Prenatal|12\/3|임신|PCOS/u);
+      expect(prepared.payload.json).not.toContain(SYNTHETIC_CLINIC_NAME);
       // The header (user + clinician only) keeps the raw names.
       expect(prepared.headerMd).toContain("Prenatal multi");
     }
@@ -501,15 +559,24 @@ describe("prepareBrief payload", () => {
   });
 
   it.each<[string, string]>([
-    // Topic-ban, pregnancy and date clauses are dropped; digit + counter tokens are masked.
+    // A SENTENCE (split only on . ! ? 。 ！ ？ and line breaks) that hits the topic-ban, pregnancy
+    // or date rules is dropped whole; digit + counter tokens are masked per token.
+    ["오늘 생리 시작, 양 많음, 배 아픔. 손발이 차가움", "손발이 차가움"],
     ["Day 92, 생리 시작한 듯. 손발이 차가움", "손발이 차가움"],
     ["92일째 한약 2포 먹음", "# 한약 # 먹음"],
     ["12/3 이후로 잠을 푹 잤다", ""],
-    ["period came back today, slept well", "slept well"],
-    ["Spotting a little; warm soup at lunch!", "warm soup at lunch!"],
+    ["12.3 이후로 잠을 푹 잤다", "# 이후로 잠을 푹 잤다"],
+    ["생리 2.5일째 지속. 손발이 차가움", "손발이 차가움"],
+    ["Took 2.5g of magnesium. Slept well", "Took # of magnesium. Slept well"],
+    ["마그네슘 500mg, 비타민D 1000IU 먹음", "마그네슘 #, 비타민D # 먹음"],
+    ["period came back today, slept well", ""],
+    ["period came back today. Slept well", "Slept well"],
+    ["Spotting a little; warm soup at lunch!", ""],
+    ["Spotting a little! Warm soup at lunch", "Warm soup at lunch"],
     ["임신 테스트 해 봄. 저녁에 산책함", "저녁에 산책함"],
-    ["pregnancy test negative, tired", "tired"],
-    ["AF showed up; felt calm after yoga", "felt calm after yoga"],
+    ["pregnancy test negative, tired", ""],
+    ["AF showed up\nfelt calm after yoga", "felt calm after yoga"],
+    ["생리통 심함？ 그래도 산책함", "그래도 산책함"],
     ["3 pouches today, 2 times walked 30 minutes", "# today, # walked # minutes"],
     ["Slept 7h, felt rested on day 5", "Slept #h, felt rested on #"],
     ["오늘 컨디션 좋음", "오늘 컨디션 좋음"],
@@ -537,6 +604,26 @@ describe("prepareBrief payload", () => {
     expect(snippet.length).toBeLessThanOrEqual(NOTE_SNIPPET_MAX_CHARS);
     expect(snippet.startsWith("[clinic] 다녀옴 [phone] 손발이")).toBe(true);
     expect(snippet.endsWith("…")).toBe(true);
+  });
+
+  it("N6: filters first, then caps, so a long dropped sentence never crowds out what follows it", () => {
+    const rawNote = `생리 시작 ${"아랫배가 묵직하고 ".repeat(30)}. 저녁에 산책함`;
+    expect(rawNote.length).toBeGreaterThan(NOTE_SNIPPET_MAX_CHARS);
+    expect(payloadOf(prepareBrief(baseInput({ notes: [{ logDate: TODAY, rawNote }] }))).noteSnippets).toEqual(["저녁에 산책함"]);
+  });
+
+  it("themes are offered only when a filtered snippet carries a cue (everyday_moments: any snippet)", () => {
+    const themesFor = (rawNote: string) => prepareBrief(baseInput({ notes: [{ logDate: TODAY, rawNote }] })).choices.themes;
+    expect(themesFor("잠을 푹 잤고 저녁에 산책함. 속이 편했음")).toEqual(["restful_sleep", "easier_digestion", "gentle_movement", "everyday_moments"]);
+    expect(themesFor("slept well, warm soup for dinner")).toEqual(["restful_sleep", "warm_meals", "everyday_moments"]);
+    expect(themesFor("새 batch 받아옴")).toEqual(["everyday_moments"]);
+    // A cue inside a dropped sentence does not count.
+    expect(themesFor("생리 때문에 피곤함. 새 batch 받아옴")).toEqual(["everyday_moments"]);
+    expect(cuedThemes([])).toEqual([]);
+    for (const [theme, cue] of Object.entries(NOTE_THEME_CUES)) {
+      expect(cue.flags, theme).toContain("u");
+      expect(cue.global, theme).toBe(false);
+    }
   });
 
   it("throws PiiLeakError when the payload still fails assertNoPii (e.g. a 10-digit count)", () => {
@@ -1419,7 +1506,7 @@ describe("runBrief", () => {
       expect(result).toMatchObject({ fallback: false, fallbackReason: null, modelUsed: "mock:mock-v1" });
       const selection = mockBriefSelection(JSON.parse(prepared.payload.json));
       if (selection === null) throw new Error("expected a selection");
-      const rendered = renderNarrative(kind, language, prepared.stats, selection);
+      const rendered = renderNarrative(kind, language, prepared.stats, resolved(selection, prepared.choices));
       expect(guardNarrative(rendered.text, language, kind, rendered.allowance, RENDERED_WEEKLY_MAX_SENTENCES)).toEqual({ ok: true });
       if (kind === "weekly_reflection") {
         expect(result.contentMd).toBe(rendered.text);
@@ -1435,7 +1522,7 @@ describe("runBrief", () => {
     const spy = answer({ observations: [{ kind: "energy", leaning: "steady" }] });
     for (const language of LANGUAGES) {
       const prepared = prepareBrief(baseInput({ kind: "weekly_reflection", language, lookbackDays: 7, stats: EMPTY_WINDOW, notes: [] }));
-      expect(hasAnyChoice(choicesOf(prepared))).toBe(false);
+      expect(hasAnyChoice(prepared.choices)).toBe(false);
       expect(await runBrief(prepared, spy)).toEqual({
         contentMd: fallbackNarrative("weekly_reflection", language, EMPTY_WINDOW),
         modelUsed: FALLBACK_MODEL_USED,
@@ -1446,17 +1533,17 @@ describe("runBrief", () => {
     expect(spy.calls).toHaveLength(0);
   });
 
-  it("sends the prepared payload, the kind/language prompt, the brief schema and LLM_TIMEOUT_BRIEF_MS", async () => {
+  it("sends the prepared payload, the kind/language prompt, the narrowed brief schema and LLM_TIMEOUT_BRIEF_MS", async () => {
     const spy = answer({ observations: [{ kind: "energy", leaning: "steady" }], closing: "be_gentle" });
     const prepared = prepareBrief(baseInput({ kind: "hanuiwon_visit", language: "ko" }));
     vi.stubEnv("LLM_TIMEOUT_BRIEF_MS", "3000");
     const result = await runBrief(prepared, spy);
     const [req] = spy.calls;
-    expect(req).toMatchObject({ task: "clinic_brief", jsonSchema: BRIEF_JSON_SCHEMA, timeoutMs: 3000 });
+    expect(req).toMatchObject({ task: "clinic_brief", jsonSchema: briefJsonSchemaFor(prepared.choices), timeoutMs: 3000 });
     expect(req.system).toBe(BRIEF_SYSTEM_PROMPTS.hanuiwon_visit.ko);
     expect(req.payload).toBe(prepared.payload);
     expect(result).toEqual({
-      contentMd: `${prepared.headerMd}\n\n## 기록 돌아보기\n\n이번 한의원 진료를 위해 30일 중 22일의 기록이 모였어요. 기록한 날의 에너지는 대체로 보통이었어요. 스스로에게 다정하게 대해 주세요.\n\n${KO_DISCLAIMER}`,
+      contentMd: `${prepared.headerMd}\n\n## 기록 돌아보기\n\n이번 한의원 진료를 위해 30일 중 22일의 기록이 모였어요. 기록한 날의 에너지는 '보통'인 날이 가장 많았어요. 스스로에게 다정하게 대해 주세요.\n\n${KO_DISCLAIMER}`,
       modelUsed: "spy:spy-1",
       fallback: false,
       fallbackReason: null,
@@ -1467,7 +1554,7 @@ describe("runBrief", () => {
     expect(spy.calls[1]).toMatchObject({ task: "weekly_brief", timeoutMs: 25000 });
     expect(ok).toEqual({
       contentMd:
-        "You checked in on 22 of these 30 days, and each entry adds to a clearer picture. Energy was mostly steady on the days you noted it. Be gentle with yourself.",
+        "You checked in on 22 of these 30 days, and each entry adds to a clearer picture. Energy was most often steady on the days you noted it. Be gentle with yourself.",
       modelUsed: "spy:spy-1",
       fallback: false,
       fallbackReason: null,
@@ -1485,17 +1572,17 @@ describe("runBrief", () => {
     };
     const en = await runBrief(weekly(), answer(selection));
     expect(en.contentMd).toBe(
-      "You checked in on 22 of these 30 days, and each entry adds to a clearer picture. Inositol was logged in this window. In the second half, cold hands and feet showed up a little less often. Some days your energy felt lower, as you described. Thanks for sharing how your body felt.",
+      "You checked in on 22 of these 30 days, and each entry adds to a clearer picture. In this window, Inositol was logged. In the second half, cold hands and feet showed up less often. Some days your energy felt lower, as you described. Thanks for sharing how your body felt.",
     );
     const ko = await runBrief(prepareBrief(baseInput({ kind: "weekly_reflection", language: "ko", lookbackDays: 7 })), answer(selection));
     expect(ko.contentMd).toBe(
-      "이번 30일 중 22일을 기록했고, 하나하나가 몸의 흐름을 보여 줘요. 이번 기간에 Inositol 기록이 있었어요. 후반부에는 손발 냉증이 조금 덜 나타났어요. 기운이 조금 처졌던 날도 메모에 담겨 있어요. 몸의 느낌을 나눠 주셔서 고마워요.",
+      "이번 30일 중 22일을 기록했고, 하나하나가 몸의 흐름을 보여 줘요. 이번 기간에 Inositol 기록이 있었어요. 후반부에는 손발 냉증이 덜 나타났어요. 기운이 조금 처졌던 날도 메모에 담겨 있어요. 몸의 느낌을 나눠 주셔서 고마워요.",
     );
   });
 
   it("accepts null for the optional closing and ignores null keys a provider fills in", async () => {
     const result = await runBrief(weekly(), answer({ observations: [{ kind: "energy", leaning: "steady", theme: null }], closing: null }));
-    expect(result).toMatchObject({ fallback: false, contentMd: expect.stringMatching(/Energy was mostly steady on the days you noted it\.$/u) });
+    expect(result).toMatchObject({ fallback: false, contentMd: expect.stringMatching(/Energy was most often steady on the days you noted it\.$/u) });
   });
 
   const rejected: Array<[string, unknown]> = [
@@ -1518,7 +1605,8 @@ describe("runBrief", () => {
         ],
       },
     ],
-    ["a duplicate theme", { observations: [{ kind: "note_theme", theme: "calmer_days" }, { kind: "note_theme", theme: "calmer_days" }] }],
+    ["a duplicate theme", { observations: [{ kind: "note_theme", theme: "lower_energy" }, { kind: "note_theme", theme: "lower_energy" }] }],
+    ["a theme no snippet cues", { observations: [{ kind: "note_theme", theme: "calmer_days" }] }],
     [
       "a duplicate supplement",
       { observations: [{ kind: "supplement_logged", name: "Inositol" }, { kind: "supplement_logged", name: "Inositol" }] },
@@ -1563,12 +1651,13 @@ describe("runBrief", () => {
     expect(result.contentMd).not.toMatch(/period|2 weeks|doctor|narrative/iu);
   });
 
-  it("a note theme needs a snippet; an energy leaning needs logged energy", async () => {
+  it("a note theme needs a cued snippet; an energy leaning needs logged energy", async () => {
     const quiet = stats({ energyDistribution: { low: 0, steady: 0, good: 0 } });
     const prepared = prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7, stats: quiet, notes: [] }));
-    expect(choicesOf(prepared)).toMatchObject({ snippetCount: 0, supplementNames: ["Inositol", "Vitamin D"] });
+    expect(prepared.choices).toMatchObject({ energyLeaning: null, themes: [], supplements: [{ name: "Inositol" }, { name: "Vitamin D" }] });
     for (const observation of [
       { kind: "note_theme", theme: "calmer_days" },
+      { kind: "note_theme", theme: "everyday_moments" },
       { kind: "energy", leaning: "low" },
       { kind: "energy", leaning: "steady" },
     ]) {
@@ -1579,11 +1668,41 @@ describe("runBrief", () => {
     });
   });
 
-  it("energy ties: any of the tied largest buckets passes", async () => {
-    const tied = prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7, stats: stats({ energyDistribution: { low: 4, steady: 1, good: 4 } }) }));
-    for (const [leaning, ok] of [["low", true], ["good", true], ["steady", false]] as const) {
-      expect((await runBrief(tied, answer({ observations: [{ kind: "energy", leaning }] }))).fallback).toBe(!ok);
+  it("energy ties (BLOCKER 1, intended change): every tied leaning is invalid_output; only a strict unique top passes", async () => {
+    const run = (energyDistribution: WindowStats["energyDistribution"], leaning: string) =>
+      runBrief(
+        prepareBrief(baseInput({ kind: "weekly_reflection", lookbackDays: 7, stats: stats({ energyDistribution }) })),
+        answer({ observations: [{ kind: "energy", leaning }] }),
+      );
+    for (const [energy, leaning] of [
+      [{ low: 4, steady: 1, good: 4 }, "low"],
+      [{ low: 4, steady: 1, good: 4 }, "good"],
+      [{ low: 4, steady: 1, good: 4 }, "steady"],
+      [{ low: 3, steady: 3, good: 3 }, "steady"],
+      [{ low: 0, steady: 2, good: 2 }, "good"],
+    ] as const) {
+      expect(await run(energy, leaning)).toMatchObject({ fallback: true, fallbackReason: "invalid_output" });
     }
+    expect(await run({ low: 4, steady: 1, good: 5 }, "good")).toMatchObject({
+      fallback: false,
+      contentMd: expect.stringContaining("Energy was most often good on the days you noted it."),
+    });
+    expect(await run({ low: 4, steady: 1, good: 5 }, "low")).toMatchObject({ fallback: true, fallbackReason: "invalid_output" });
+    expect([
+      energyLeaning({ low: 4, steady: 1, good: 4 }),
+      energyLeaning({ low: 0, steady: 0, good: 0 }),
+      energyLeaning({ low: 1, steady: 0, good: 0 }),
+      energyLeaning({ low: 2, steady: 3, good: 2 }),
+      energyLeaning({ low: 2, steady: 3, good: 4 }),
+    ]).toEqual([null, null, "low", "steady", "good"]);
+    // Only a tie and nothing else: nothing to select, no provider call.
+    const onlyTie = prepareBrief(
+      baseInput({ stats: { ...EMPTY_WINDOW, daysLogged: 2, energyDistribution: { low: 1, steady: 1, good: 0 } }, notes: [] }),
+    );
+    expect(hasAnyChoice(onlyTie.choices)).toBe(false);
+    expect(await runBrief(onlyTie, answer({ observations: [{ kind: "energy", leaning: "low" }] }))).toMatchObject({
+      fallbackReason: "no_observations",
+    });
   });
 
   it("the trend cross-check uses the 0.05 threshold on each side", () => {
@@ -1597,19 +1716,43 @@ describe("runBrief", () => {
     ]);
     const c = (rate: number | null): BriefChoices => ({
       rateDelta: { coldHandsFeet: rate, lowerAbdomenCold: null, digestionGood: null, sleepGood: null, bloating: null, pelvicTwinge: null },
-      energy: { low: 0, steady: 0, good: 0 },
-      supplementNames: [],
-      snippetCount: 0,
+      energyLeaning: null,
+      themes: [],
+      supplements: [],
     });
     const pick = (direction: string): BriefSelection =>
       BriefSelectionSchema.parse({ observations: [{ kind: "trend", marker: "coldHandsFeet", direction }] });
-    expect(selectionMatchesPayload(pick("more_often"), c(0.05))).toBe(true);
-    expect(selectionMatchesPayload(pick("about_the_same"), c(0.05))).toBe(false);
-    expect(selectionMatchesPayload(pick("about_the_same"), c(-0.049))).toBe(true);
-    expect(selectionMatchesPayload(pick("less_often"), c(-0.05))).toBe(true);
-    expect(selectionMatchesPayload(pick("less_often"), c(null))).toBe(false);
+    expect(resolveSelection(pick("more_often"), c(0.05))).toEqual({
+      observations: [{ kind: "trend", marker: "coldHandsFeet", direction: "more_often", strength: "slight" }],
+    });
+    expect(resolveSelection(pick("about_the_same"), c(0.05))).toBeNull();
+    expect(resolveSelection(pick("about_the_same"), c(-0.049))).not.toBeNull();
+    expect(resolveSelection(pick("less_often"), c(-0.05))).not.toBeNull();
+    expect(resolveSelection(pick("less_often"), c(null))).toBeNull();
     expect(hasAnyChoice(c(null))).toBe(false);
     expect(hasAnyChoice(c(0))).toBe(true);
+  });
+
+  it.each<[number, "slight" | "clear", string, string]>([
+    // BLOCKER 2: the qualifier comes from |rateDelta| (TREND_CLEAR = 0.25), never from the LLM.
+    [0.05, "slight", "In the second half, good sleep showed up a little more often.", "후반부에는 숙면이 조금 더 자주 나타났어요."],
+    [0.249, "slight", "In the second half, good sleep showed up a little more often.", "후반부에는 숙면이 조금 더 자주 나타났어요."],
+    [0.25, "clear", "In the second half, good sleep showed up more often.", "후반부에는 숙면이 더 자주 나타났어요."],
+    [1, "clear", "In the second half, good sleep showed up more often.", "후반부에는 숙면이 더 자주 나타났어요."],
+    [-0.249, "slight", "In the second half, good sleep showed up a little less often.", "후반부에는 숙면이 조금 덜 나타났어요."],
+    [-0.25, "clear", "In the second half, good sleep showed up less often.", "후반부에는 숙면이 덜 나타났어요."],
+    [-1, "clear", "In the second half, good sleep showed up less often.", "후반부에는 숙면이 덜 나타났어요."],
+  ])("trend qualifier at rateDelta %s → %s", async (rate, strength, en, ko) => {
+    expect(TREND_CLEAR).toBe(0.25);
+    expect(trendStrength(rate)).toBe(strength);
+    const direction = rate > 0 ? "more_often" : "less_often";
+    const s = stats({ constitutionalTrends: { ...stats().constitutionalTrends, rateDelta: { ...stats().constitutionalTrends.rateDelta, sleepGood: rate } } });
+    for (const [language, expected] of [["en", en], ["ko", ko]] as const) {
+      const prepared = prepareBrief(baseInput({ kind: "obgyn_visit", language, stats: s }));
+      const result = await runBrief(prepared, answer({ observations: [{ kind: "trend", marker: "sleepGood", direction }] }));
+      expect(result.fallback).toBe(false);
+      expect(result.contentMd).toContain(expected);
+    }
   });
 
   it("the selection schema rejects non-objects and non-object observations", () => {
@@ -1621,23 +1764,34 @@ describe("runBrief", () => {
     });
   });
 
-  it("briefChoices reads only a v5 brief payload", () => {
-    for (const json of ["{", "null", "{}", '{"stats":{}}', JSON.stringify({ task: "weekly_brief" })]) {
-      expect(briefChoices({ json } as unknown as SanitizedLlmPayload)).toBeNull();
+  it("N2 / N9: a supplement renders the matched choice's display name, never the LLM string or a placeholder", async () => {
+    const s = stats({ supplementDays: [{ name: `${SYNTHETIC_CLINIC_NAME} 처방 ${SYNTHETIC_PHONE}`, days: 1 }, { name: "Magnesium <glycinate>", days: 2 }] });
+    const ctx = buildScrubContext([{ clinicName: SYNTHETIC_CLINIC_NAME }]);
+    for (const language of LANGUAGES) {
+      const prepared = prepareBrief(baseInput({ kind: "weekly_reflection", language, lookbackDays: 7, stats: s, ctx }));
+      const result = await runBrief(
+        prepared,
+        answer({
+          observations: [
+            { kind: "supplement_logged", name: "[clinic] 처방 [phone]" },
+            { kind: "supplement_logged", name: "Magnesium <glycinate>" },
+          ],
+        }),
+      );
+      expect(result.fallback).toBe(false);
+      expect(result.contentMd).toContain(`${SYNTHETIC_CLINIC_NAME} 처방 ${SYNTHETIC_PHONE}`);
+      expect(result.contentMd).toContain("Magnesium glycinate");
+      expect(result.contentMd).not.toMatch(/\[clinic\]|\[phone\]|[<>]/u);
     }
-    expect(choicesOf(weekly())).toEqual({
-      rateDelta: stats().constitutionalTrends.rateDelta,
-      energy: { low: 2, steady: 9, good: 5 },
-      supplementNames: ["Inositol", "Vitamin D"],
-      snippetCount: 1,
-    });
+    const c: BriefChoices = { ...weekly().choices, supplements: [{ name: "Mg", display: "Magnesium" }] };
+    const r = resolveSelection(BriefSelectionSchema.parse({ observations: [{ kind: "supplement_logged", name: "Mg" }] }), c);
+    expect(r).toEqual({ observations: [{ kind: "supplement_logged", display: "Magnesium" }] });
+    expect(renderNarrative("weekly_reflection", "en", null, r ?? { observations: [] }).text).toBe("In this window, Magnesium was logged.");
   });
 
-  it("the guard still backstops rendered text: a hand-built payload offering an unsafe name → guard_rejected", async () => {
+  it("the guard still backstops rendered text: hand-built choices offering an unsafe name → guard_rejected", async () => {
     const prepared = weekly();
-    const sent = JSON.parse(prepared.payload.json) as BriefPayloadJson;
-    sent.choices.supplementNames = ["Prenatal multi"];
-    const handBuilt = { ...prepared, payload: toSanitizedLlmPayload(sent, {}) };
+    const handBuilt = { ...prepared, choices: { ...prepared.choices, supplements: [{ name: "Prenatal multi", display: "Prenatal multi" }] } };
     const result = await runBrief(handBuilt, answer({ observations: [{ kind: "supplement_logged", name: "Prenatal multi" }] }));
     expect(result).toEqual({
       contentMd: fallbackNarrative("weekly_reflection", "en", stats()),
@@ -1700,6 +1854,7 @@ describe("runBrief", () => {
       lookbackDays: 7,
       headerMd: kind === "weekly_reflection" ? "" : "# Header",
       payload: toSanitizedLlmPayload({ task: "weekly_brief" }, {}),
+      choices: prepareBrief(baseInput()).choices,
       inputDigest: "x",
       stats: badStats as WindowStats,
     });
@@ -1716,16 +1871,17 @@ describe("runBrief", () => {
     expect((await runBrief(odd({ ...stats(), daysLogged: -1 }, "hanuiwon_visit", "en"), fail)).contentMd).toBe(
       `# Header\n\n## Reflection\n\nThe summary above lists what was logged in this window. A written reflection was not prepared this time, so the table is a good place to start the conversation.\n\n${EN_DISCLAIMER}`,
     );
-    // A payload without choices: the provider still runs (brand check), but no selection can pass the cross-check.
+    // A PreparedBrief without choices is malformed: provider_error, no provider call.
     const valid = answer({ observations: [{ kind: "energy", leaning: "steady" }] });
-    expect(await runBrief(odd(stats(), "weekly_reflection", "en"), valid)).toMatchObject({ fallback: true, fallbackReason: "invalid_output" });
-    expect(valid.calls).toHaveLength(1);
+    const noChoices = { ...odd(stats(), "weekly_reflection", "en"), choices: undefined as unknown as BriefChoices };
+    expect(await runBrief(noChoices, valid)).toMatchObject({ fallback: true, fallbackReason: "provider_error" });
+    expect(valid.calls).toHaveLength(0);
   });
 
   it("renders without the opener when the prepared stats are unusable but the payload is valid", async () => {
     const prepared = { ...weekly(), stats: "nope" as unknown as WindowStats };
     expect(await runBrief(prepared, answer({ observations: [{ kind: "energy", leaning: "steady" }] }))).toEqual({
-      contentMd: "Energy was mostly steady on the days you noted it.",
+      contentMd: "Energy was most often steady on the days you noted it.",
       modelUsed: "spy:spy-1",
       fallback: false,
       fallbackReason: null,
@@ -1756,20 +1912,34 @@ describe("runBrief", () => {
 /* ------------------------------------------------------------------ */
 
 describe("renderNarrative and the reviewed templates", () => {
-  const NAMES = ["Inositol", "Vitamin D", "Magnesium", "Omega 3", "마그네슘", "이노시톨", "Myo-Inositol 2000mg", "NAC", "철분제", "[clinic] 처방 [phone]"];
-  const OBSERVATIONS: Observation[] = [
-    ...TREND_MARKERS.flatMap((marker) => TREND_DIRECTIONS.map((direction): Observation => ({ kind: "trend", marker, direction }))),
-    ...ENERGY_LEANINGS.map((leaning): Observation => ({ kind: "energy", leaning })),
-    ...NOTE_THEMES.map((theme): Observation => ({ kind: "note_theme", theme })),
-    ...NAMES.map((name): Observation => ({ kind: "supplement_logged", name })),
+  const NAMES = [
+    "Inositol",
+    "Vitamin D",
+    "Magnesium",
+    "Omega 3",
+    "마그네슘",
+    "이노시톨",
+    "Myo-Inositol 2000mg",
+    "NAC",
+    "철분제",
+    `${SYNTHETIC_CLINIC_NAME} 처방 ${SYNTHETIC_PHONE}`,
   ];
+  const OBSERVATIONS: ResolvedObservation[] = [
+    ...TREND_MARKERS.flatMap((marker) =>
+      TREND_DIRECTIONS.flatMap((direction) => (["slight", "clear"] as const).map((strength): ResolvedObservation => ({ kind: "trend", marker, direction, strength }))),
+    ),
+    ...ENERGY_LEANINGS.map((leaning): ResolvedObservation => ({ kind: "energy", leaning })),
+    ...NOTE_THEMES.map((theme): ResolvedObservation => ({ kind: "note_theme", theme })),
+    ...NAMES.map((display): ResolvedObservation => ({ kind: "supplement_logged", display })),
+  ];
+  const namesOf = (o: ResolvedObservation) => (o.kind === "supplement_logged" ? [o.display] : []);
 
   it.each(LANGUAGES)("[%s] every enum value renders to one calm sentence that passes the guard on its own", (language) => {
     for (const kind of KINDS) {
       for (const observation of OBSERVATIONS) {
         const rendered = renderNarrative(kind, language, null, { observations: [observation] });
         expect(rendered.text).toBe(renderObservation(observation, language));
-        expect(rendered.allowance).toEqual(allowance([], observation.kind === "supplement_logged" ? [observation.name] : []));
+        expect(rendered.allowance).toEqual(allowance([], namesOf(observation)));
         expect(guardNarrative(rendered.text, language, kind, rendered.allowance)).toEqual({ ok: true });
       }
       for (const closing of CLOSINGS) {
@@ -1784,7 +1954,7 @@ describe("renderNarrative and the reviewed templates", () => {
   it.each(LANGUAGES)("[%s] every adjacent pair (opener, observations, closing) passes the guard together", (language) => {
     const t = BRIEF_TEMPLATES[language];
     const units = [
-      ...OBSERVATIONS.map((o) => ({ text: renderObservation(o, language), names: o.kind === "supplement_logged" ? [o.name] : [] })),
+      ...OBSERVATIONS.map((o) => ({ text: renderObservation(o, language), names: namesOf(o) })),
       ...CLOSINGS.map((c) => ({ text: t.closing[c], names: [] as string[] })),
     ];
     let checked = 0;
@@ -1800,31 +1970,62 @@ describe("renderNarrative and the reviewed templates", () => {
     expect(checked).toBe(3 * (units.length + 1) * units.length);
   });
 
+  it("templates: plurality energy wording, no pace or logging closing, the N4 supplement sentence", () => {
+    expect(BRIEF_TEMPLATES.en.energy).toEqual({
+      steady: "Energy was most often steady on the days you noted it.",
+      good: "Energy was most often good on the days you noted it.",
+      low: "Energy was most often low on the days you noted it.",
+    });
+    expect(BRIEF_TEMPLATES.ko.energy).toEqual({
+      steady: "기록한 날의 에너지는 '보통'인 날이 가장 많았어요.",
+      good: "기록한 날의 에너지는 '좋음'인 날이 가장 많았어요.",
+      low: "기록한 날의 에너지는 '낮음'인 날이 가장 많았어요.",
+    });
+    expect(BRIEF_TEMPLATES.en.closing).toEqual({
+      thank_you: "Thanks for sharing how your body felt.",
+      rest_well: "Wishing you restful days.",
+      be_gentle: "Be gentle with yourself.",
+    });
+    expect(BRIEF_TEMPLATES.ko.closing).toEqual({
+      thank_you: "몸의 느낌을 나눠 주셔서 고마워요.",
+      rest_well: "편안한 날들 보내세요.",
+      be_gentle: "스스로에게 다정하게 대해 주세요.",
+    });
+    for (const language of LANGUAGES) {
+      for (const text of Object.values(BRIEF_TEMPLATES[language].closing)) expect(text).not.toMatch(/pace|속도|기록|log|check/iu);
+    }
+    expect(BRIEF_TEMPLATES.en.supplement("Inositol")).toBe("In this window, Inositol was logged.");
+    // The name modifies 기록 ("Inositol 기록이"): 이 follows 기록, whatever the name ends with.
+    expect(BRIEF_TEMPLATES.ko.supplement("마그네슘")).toBe("이번 기간에 마그네슘 기록이 있었어요.");
+    expect(BRIEF_TEMPLATES.ko.supplement("비타민D")).toBe("이번 기간에 비타민D 기록이 있었어요.");
+  });
+
   it("the longest render (opener, 3 observations, closing) fits the weekly limit, and its allowance is exactly what was rendered", () => {
     const selection: BriefSelection = {
       observations: [
         { kind: "trend", marker: "lowerAbdomenCold", direction: "about_the_same" },
         { kind: "supplement_logged", name: "Vitamin D" },
-        { kind: "note_theme", theme: "gentle_movement" },
+        { kind: "note_theme", theme: "lower_energy" },
       ],
-      closing: "gentle_pace",
+      closing: "rest_well",
     };
+    const choices = prepareBrief(baseInput()).choices;
     for (const language of LANGUAGES) {
-      const rendered = renderNarrative("weekly_reflection", language, stats(), selection);
+      const rendered = renderNarrative("weekly_reflection", language, stats(), resolved(selection, choices));
       expect(rendered.allowance).toEqual(allowance([22, 30], ["Vitamin D"]));
       expect(guardNarrative(rendered.text, language, "weekly_reflection", rendered.allowance, RENDERED_WEEKLY_MAX_SENTENCES)).toEqual({ ok: true });
       // Any other number fails the backstop.
       expect(guardNarrative(`${rendered.text.slice(0, -1)} 7.`, language, "obgyn_visit", rendered.allowance)).toEqual({ ok: false, reason: "unlisted_number" });
     }
-    expect(renderNarrative("weekly_reflection", "en", stats(), selection).text).toBe(
-      "You checked in on 22 of these 30 days, and each entry adds to a clearer picture. Across both halves, lower-abdomen coldness stayed about the same. Vitamin D was logged in this window. You mentioned walks or gentle movement on some days. Any pace that feels right is enough.",
+    expect(renderNarrative("weekly_reflection", "en", stats(), resolved(selection, choices)).text).toBe(
+      "You checked in on 22 of these 30 days, and each entry adds to a clearer picture. Across both halves, lower-abdomen coldness stayed about the same. In this window, Vitamin D was logged. Some days your energy felt lower, as you described. Wishing you restful days.",
     );
-    expect(renderNarrative("weekly_reflection", "ko", stats(), selection).text).toBe(
-      "이번 30일 중 22일을 기록했고, 하나하나가 몸의 흐름을 보여 줘요. 아랫배 냉감은 전반부와 후반부가 비슷했어요. 이번 기간에 Vitamin D 기록이 있었어요. 산책이나 가벼운 움직임을 했다는 메모가 있었어요. 지금의 속도면 충분해요.",
+    expect(renderNarrative("weekly_reflection", "ko", stats(), resolved(selection, choices)).text).toBe(
+      "이번 30일 중 22일을 기록했고, 하나하나가 몸의 흐름을 보여 줘요. 아랫배 냉감은 전반부와 후반부가 비슷했어요. 이번 기간에 Vitamin D 기록이 있었어요. 기운이 조금 처졌던 날도 메모에 담겨 있어요. 편안한 날들 보내세요.",
     );
     // No opener without logged days.
     expect(renderNarrative("weekly_reflection", "en", VARIANTS.no_data, { observations: [{ kind: "energy", leaning: "low" }] })).toEqual({
-      text: "Energy ran a little low on the days you noted it.",
+      text: "Energy was most often low on the days you noted it.",
       allowance: allowance([]),
     });
   });
@@ -1832,8 +2033,15 @@ describe("renderNarrative and the reviewed templates", () => {
   it("Korean particles follow the final consonant (Latin endings count as open)", () => {
     expect([subjectParticle("손발 냉증"), subjectParticle("편한 소화"), subjectParticle("Inositol")]).toEqual(["이", "가", "가"]);
     expect([topicParticle("숙면"), topicParticle("편한 소화"), topicParticle("NAC")]).toEqual(["은", "는", "는"]);
-    expect(renderObservation({ kind: "trend", marker: "digestionGood", direction: "about_the_same" }, "ko")).toBe("편한 소화는 전반부와 후반부가 비슷했어요.");
-    expect(renderObservation({ kind: "trend", marker: "digestionGood", direction: "more_often" }, "ko")).toBe("후반부에는 편한 소화가 조금 더 자주 나타났어요.");
+    expect(renderObservation({ kind: "trend", marker: "digestionGood", direction: "about_the_same", strength: "slight" }, "ko")).toBe(
+      "편한 소화는 전반부와 후반부가 비슷했어요.",
+    );
+    expect(renderObservation({ kind: "trend", marker: "digestionGood", direction: "more_often", strength: "slight" }, "ko")).toBe(
+      "후반부에는 편한 소화가 조금 더 자주 나타났어요.",
+    );
+    expect(renderObservation({ kind: "trend", marker: "digestionGood", direction: "more_often", strength: "clear" }, "ko")).toBe(
+      "후반부에는 편한 소화가 더 자주 나타났어요.",
+    );
   });
 });
 
@@ -1933,16 +2141,15 @@ describe("mockBriefSelection", () => {
     const raw = mockBriefSelection(JSON.parse(prepared.payload.json));
     if (raw === null) throw new Error("expected a selection");
     const parsed = BriefSelectionSchema.safeParse(raw);
-    const selectable = hasAnyChoice(choicesOf(prepared));
+    const selectable = hasAnyChoice(prepared.choices);
     expect(parsed.success).toBe(selectable);
     if (!parsed.success) return { selection: raw, text: null };
-    expect(selectionMatchesPayload(parsed.data, choicesOf(prepared))).toBe(true);
-    const rendered = renderNarrative(kind, language, prepared.stats, parsed.data);
+    const rendered = renderNarrative(kind, language, prepared.stats, resolved(parsed.data, prepared.choices));
     expect(guardNarrative(rendered.text, language, kind, rendered.allowance, RENDERED_WEEKLY_MAX_SENTENCES)).toEqual({ ok: true });
     return { selection: parsed.data, text: rendered.text };
   };
 
-  it.each<[Partial<WindowStats>, Observation]>([
+  it.each<[Partial<WindowStats>, BriefSelection["observations"][number]]>([
     [{ constitutionalTrends: rates({ digestionGood: 0.2 }) }, { kind: "trend", marker: "digestionGood", direction: "more_often" }],
     [{ constitutionalTrends: rates({ bloating: -0.1 }) }, { kind: "trend", marker: "bloating", direction: "less_often" }],
     [{ constitutionalTrends: rates({ bloating: -0.1, coldHandsFeet: 0.3 }) }, { kind: "trend", marker: "coldHandsFeet", direction: "more_often" }],
@@ -1952,14 +2159,16 @@ describe("mockBriefSelection", () => {
     expect(select("weekly_reflection", "en", stats(over)).selection.observations[0]).toEqual(expected);
   });
 
-  it.each<[WindowStats["energyDistribution"], string, string]>([
-    [{ low: 1, steady: 2, good: 5 }, "good", "gentle_pace"],
+  it.each<[WindowStats["energyDistribution"], string | null, string]>([
+    [{ low: 1, steady: 2, good: 5 }, "good", "rest_well"],
     [{ low: 6, steady: 2, good: 5 }, "low", "be_gentle"],
-    [{ low: 3, steady: 3, good: 3 }, "steady", "gentle_pace"],
-    [{ low: 3, steady: 1, good: 3 }, "good", "gentle_pace"],
-  ])("energy %j → the calm-tie top %s, closing %s", (energyDistribution, leaning, closing) => {
+    [{ low: 1, steady: 4, good: 2 }, "steady", "rest_well"],
+    // Ties: the mock skips energy.
+    [{ low: 3, steady: 3, good: 3 }, null, "thank_you"],
+    [{ low: 3, steady: 1, good: 3 }, null, "thank_you"],
+  ])("energy %j → the strict top %s, closing %s", (energyDistribution, leaning, closing) => {
     const { selection } = select("weekly_reflection", "en", stats({ energyDistribution }));
-    expect(selection.observations[1]).toEqual({ kind: "energy", leaning });
+    expect(selection.observations.find((o) => o.kind === "energy")).toEqual(leaning === null ? undefined : { kind: "energy", leaning });
     expect(selection.closing).toBe(closing);
   });
 
@@ -1981,7 +2190,7 @@ describe("mockBriefSelection", () => {
       closing: "thank_you",
     });
     expect(text).toBe(
-      "For this OB/GYN visit, your logs cover 22 of 30 days. In the second half, cold hands and feet showed up a little less often. Inositol was logged in this window. Thanks for sharing how your body felt.",
+      "For this OB/GYN visit, your logs cover 22 of 30 days. In the second half, cold hands and feet showed up less often. In this window, Inositol was logged. Thanks for sharing how your body felt.",
     );
   });
 
@@ -2052,11 +2261,12 @@ describe("mockBriefSelection", () => {
             for (const language of LANGUAGES) {
               const prepared = prepareBrief({ kind, language, lookbackDays, stats: s, notes, ctx });
               const result = await runBrief(prepared, mock);
-              if (hasAnyChoice(choicesOf(prepared))) {
+              if (hasAnyChoice(prepared.choices)) {
                 expect(result).toMatchObject({ fallback: false, fallbackReason: null, modelUsed: "mock:mock-v1" });
               } else {
+                // Nothing offered at all: no known marker, no strict energy top, no snippet, no supplement.
                 expect(result).toMatchObject({ fallback: true, fallbackReason: "no_observations" });
-                expect(s.daysLogged).toBe(0);
+                expect(payloadOf(prepared).choices).toMatchObject({ markers: [], energyLeanings: [], themes: [], supplementNames: [] });
                 empty += 1;
               }
               expect(guardNarrative(fallbackNarrative(kind, language, s), language, kind, templateAllowance(s))).toEqual({ ok: true });

@@ -101,6 +101,7 @@ Scripts that run outside Next (`db:*`) load `.env.local` via `tsx --env-file-if-
 - Port 3000 belongs to the owner's live `npm run dev` preview (dev DB, 390x844 frame). Never bind 3000, never stop that server, and never run `npm run db:seed` or write to the dev DB unless the owner asks. `next build` is safe to run alongside it (Next 16 dev writes to `.next/dev`).
 - Frontend builds screens in this order, running `npm run typecheck` after each: (1) shared shell (palette tokens, BottomNav, KR/EN toggle, restyled /login); (2) `/` Today; (3) `/timeline`; (4) `/briefs` (+ print CSS); (5) `/settings` + `app/manifest.ts` + `public/sw.js`.
 - Any server-side Web Push sending helper must refuse redirects and send only to an allowlist of push services: `*.push.apple.com`, `fcm.googleapis.com`, `updates.push.services.mozilla.com`. Subscribe already rejects loopback/private/link-local hosts; apply the same allowlist there too.
+- Brief `contentMd` is user data: render Markdown with raw HTML disabled (no `dangerouslySetInnerHTML` on unsanitized output); "Copy Markdown" copies the stored text as-is.
 - M4 Reviewer focus: zero-guilt copy, tap targets >= 48px, KR/EN string completeness, header rendering when daysWithoutNaturalBleed is null (active pill regimen).
 
 ## Scope guard (V1)
@@ -128,7 +129,7 @@ Findings / Risks: one bullet per issue, or None
 ## Milestones
 - [x] M1 Foundation, DB & Auth — `db:migrate` + `db:seed` clean (both scenarios); unauthenticated `/api/today` → 401; Shortcut bearer allowlist enforced
 - [x] M2 Domain + unit tests — amenorrhea, stats, sanitize; boundaries 74/75/89/90; anchor most-recent rule + tie-breaks; `npm test` 100% green
-- [ ] M3 CRUD + LLM routes — all `/api/*` incl. `/api/logs/quick`; provider mock|gemini|ollama; contract tests green under mock; build green
+- [x] M3 CRUD + LLM routes — all `/api/*` incl. `/api/logs/quick`; provider mock|gemini|ollama; contract tests green under mock; build green
 - [ ] M4 PWA UI + blind E2E — 4 screens, manifest/SW, KR/EN, print CSS; lint, test, build, E2E all green
 
 Each milestone closes only after the Reviewer gate has no open BLOCKERs and the owner signs off.

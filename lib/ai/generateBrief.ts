@@ -8,10 +8,11 @@
  *   and snippet texts: no ids, timestamps, dates or logging counts), the
  *   deterministic clinic header (never sent to the LLM), and the stale-proof
  *   cache digest.
- * - runBrief (NEVER throws): the LLM only SELECTS 1–3 observations from fixed
- *   enums (BRIEF_JSON_SCHEMA). zod validates the JSON, TypeScript cross-checks
- *   every selection against the payload (selectionMatchesPayload), renders
- *   every sentence from reviewed ko/en templates (briefText.ts), and runs
+ * - runBrief (NEVER throws): the LLM only SELECTS 1–3 observations from the
+ *   prepared choices (briefJsonSchemaFor). zod validates the JSON, TypeScript
+ *   cross-checks every selection and resolves it to the matched choice
+ *   (resolveSelection), renders every sentence from reviewed ko/en templates
+ *   (briefText.ts), and runs
  *   guardNarrative on the rendered text as a backstop. Any failure serves the
  *   calm template (modelUsed = FALLBACK_MODEL_USED). No LLM-written text ever
  *   reaches the user.
@@ -34,7 +35,9 @@ import { EnvError, getLlmEnv } from "../server/env";
 import {
   BRIEF_TEMPLATES,
   CLOSINGS,
+  cuedThemes,
   ENERGY_LEANINGS,
+  energyLeaning,
   NOTE_THEME_MEANINGS,
   NOTE_THEMES,
   renderObservation,
@@ -43,13 +46,19 @@ import {
   TREND_MARKERS,
   trendChoice,
   trendDirection,
+  trendStrength,
   type BriefSelection,
+  type Closing,
+  type EnergyLeaning,
+  type NoteTheme,
   type Observation,
+  type ResolvedObservation,
   type TrendMarker,
 } from "./briefText";
 import { callLlmJson, defineSystemPrompt, type LlmFailureReason, type LlmProvider, type SystemPrompt } from "./provider";
 import {
   canonicalJson,
+  sanitizeNote,
   sanitizeNoteSnippet,
   sanitizeWindowStats,
   toSanitizedLlmPayload,
@@ -98,6 +107,8 @@ export interface PreparedBrief {
   /** Deterministic Markdown header for clinic briefs; "" for weekly. Never sent to the LLM. */
   headerMd: string;
   payload: SanitizedLlmPayload;
+  /** What the payload offers to select from, plus the display names. Server-only; runBrief resolves selections against it. */
+  choices: BriefChoices;
   /** sha256 hex of canonicalJson({ promptVersion, kind, language, lookbackDays, stats (raw), noteSnippets }). */
   inputDigest: string;
   /** Snapshot of the RAW input stats. Server-only, never sent to the LLM; runBrief's fallback renders from it. */
@@ -140,33 +151,27 @@ const observationSchema = (kind: string, fields: Record<string, unknown>) => ({
   properties: { kind: enumSchema([kind]), ...fields },
   required: ["kind", ...Object.keys(fields)],
 });
-
-/**
- * Structured output for every brief (Gemini responseSchema / Ollama format):
- * 1–3 observations picked from fixed enums, plus an optional closing. No
- * field is ever shown to the user as text; `name` must equal a payload
- * supplement name (checked in TypeScript).
- */
-export const BRIEF_JSON_SCHEMA: Record<string, unknown> = {
+const selectionSchema = (branches: Array<Record<string, unknown>>): Record<string, unknown> => ({
   type: "object",
   properties: {
-    observations: {
-      type: "array",
-      minItems: 1,
-      maxItems: MAX_OBSERVATIONS,
-      items: {
-        anyOf: [
-          observationSchema("trend", { marker: enumSchema(TREND_MARKERS), direction: enumSchema(TREND_DIRECTIONS) }),
-          observationSchema("energy", { leaning: enumSchema(ENERGY_LEANINGS) }),
-          observationSchema("note_theme", { theme: enumSchema(NOTE_THEMES) }),
-          observationSchema("supplement_logged", { name: { type: "string" } }),
-        ],
-      },
-    },
+    observations: { type: "array", minItems: 1, maxItems: MAX_OBSERVATIONS, items: { anyOf: branches } },
     closing: enumSchema(CLOSINGS),
   },
   required: ["observations"],
-};
+});
+
+/**
+ * The contract shape (Gemini responseSchema / Ollama format dialect): 1–3
+ * observations picked from fixed enums, plus an optional closing. Each request
+ * narrows it to the prepared choices (briefJsonSchemaFor). No field is ever
+ * shown to the user as text.
+ */
+export const BRIEF_JSON_SCHEMA: Record<string, unknown> = selectionSchema([
+  observationSchema("trend", { marker: enumSchema(TREND_MARKERS), direction: enumSchema(TREND_DIRECTIONS) }),
+  observationSchema("energy", { leaning: enumSchema(ENERGY_LEANINGS) }),
+  observationSchema("note_theme", { theme: enumSchema(NOTE_THEMES) }),
+  observationSchema("supplement_logged", { name: { type: "string" } }),
+]);
 
 /** Drops null-valued keys (an optional field a provider filled with null); any other extra key fails `strictObject`. */
 function withoutNulls(value: unknown): unknown {
@@ -184,7 +189,7 @@ const ObservationSchema = z.preprocess(
   ]),
 );
 
-/** zod schema for the LLM output (shape and enums only; selectionMatchesPayload does the cross-check). */
+/** zod schema for the LLM output (shape and enums only; resolveSelection does the cross-check). */
 export const BriefSelectionSchema: z.ZodType<BriefSelection> = z.preprocess(
   withoutNulls,
   z.strictObject({
@@ -193,78 +198,95 @@ export const BriefSelectionSchema: z.ZodType<BriefSelection> = z.preprocess(
   }),
 );
 
-/** What the payload offers to select from (read back from the exact payload JSON). */
+/** An offered supplement: `name` is the sanitized name sent to the LLM; `display` is the user's own name, rendered. */
+export interface SupplementChoice {
+  name: string;
+  display: string;
+}
+
+/**
+ * What a prepared brief offers to select from. Server-side (PreparedBrief.choices);
+ * the payload carries the same choices, minus the display names.
+ */
 export interface BriefChoices {
+  /** Sanitized rateDelta per marker (null: not enough logs). */
   rateDelta: Record<TrendMarker, number | null>;
-  energy: { low: number; steady: number; good: number };
-  supplementNames: string[];
-  snippetCount: number;
+  /** The strictly largest energy bucket; null when none was logged or the top is tied. */
+  energyLeaning: EnergyLeaning | null;
+  /** Themes with a cue in at least one filtered snippet (cuedThemes). */
+  themes: NoteTheme[];
+  /** Distinct offered names, sorted by name. */
+  supplements: SupplementChoice[];
 }
 
-const ChoicesPayloadSchema = z.object({
-  stats: z.object({
-    rateDelta: z.object(Object.fromEntries(TREND_MARKERS.map((m) => [m, z.number().nullable()])) as Record<TrendMarker, z.ZodNullable<z.ZodNumber>>),
-    energyDistribution: z.object({ low: z.number(), steady: z.number(), good: z.number() }),
-  }),
-  choices: z.object({ supplementNames: z.array(z.string()) }),
-  noteSnippets: z.array(z.string()),
-});
-
-/** The choices in a prepared payload, or null when the payload is not a v5 brief payload. */
-export function briefChoices(payload: SanitizedLlmPayload): BriefChoices | null {
-  let value: unknown;
-  try {
-    value = JSON.parse(payload.json);
-  } catch {
-    return null;
-  }
-  const parsed = ChoicesPayloadSchema.safeParse(value);
-  if (!parsed.success) return null;
-  const { stats, choices, noteSnippets } = parsed.data;
-  return {
-    rateDelta: stats.rateDelta,
-    energy: stats.energyDistribution,
-    supplementNames: choices.supplementNames,
-    snippetCount: noteSnippets.length,
-  };
-}
+/** Markers whose rateDelta is known. */
+const knownMarkers = (c: BriefChoices) => TREND_MARKERS.filter((m) => trendChoice(c.rateDelta[m]) !== null);
 
 /** True when at least one observation could pass the cross-check. */
 export function hasAnyChoice(c: BriefChoices): boolean {
-  return (
-    TREND_MARKERS.some((m) => trendChoice(c.rateDelta[m]) !== null) ||
-    c.energy.low + c.energy.steady + c.energy.good > 0 ||
-    c.supplementNames.length > 0 ||
-    c.snippetCount > 0
-  );
+  return knownMarkers(c).length > 0 || c.energyLeaning !== null || c.themes.length > 0 || c.supplements.length > 0;
+}
+
+/**
+ * BRIEF_JSON_SCHEMA narrowed to one request: trend markers with a known
+ * rateDelta, the single energy leaning, the cued themes and the offered
+ * supplement names as enums. A kind with nothing to offer is left out of the
+ * anyOf. Call only when hasAnyChoice(c).
+ */
+export function briefJsonSchemaFor(c: BriefChoices): Record<string, unknown> {
+  const markers = knownMarkers(c);
+  return selectionSchema([
+    ...(markers.length === 0 ? [] : [observationSchema("trend", { marker: enumSchema(markers), direction: enumSchema(TREND_DIRECTIONS) })]),
+    ...(c.energyLeaning === null ? [] : [observationSchema("energy", { leaning: enumSchema([c.energyLeaning]) })]),
+    ...(c.themes.length === 0 ? [] : [observationSchema("note_theme", { theme: enumSchema(c.themes) })]),
+    ...(c.supplements.length === 0 ? [] : [observationSchema("supplement_logged", { name: enumSchema(c.supplements.map((s) => s.name)) })]),
+  ]);
 }
 
 const selectionKey = (o: Observation) =>
   o.kind === "trend" ? `trend:${o.marker}` : o.kind === "energy" ? "energy" : o.kind === "note_theme" ? `theme:${o.theme}` : `supplement:${o.name}`;
 
-/**
- * Cross-checks a zod-valid selection against the payload, in TypeScript:
- * a trend direction must match the sign of rateDelta (TREND_EPSILON); an
- * energy leaning must be the largest bucket (ties allowed); a note theme needs
- * at least one snippet; a supplement name must be one of the payload's names;
- * no marker, energy, theme or name may be selected twice.
- */
-export function selectionMatchesPayload(selection: BriefSelection, c: BriefChoices): boolean {
-  const keys = selection.observations.map(selectionKey);
-  if (new Set(keys).size !== keys.length) return false;
-  const topEnergy = Math.max(c.energy.low, c.energy.steady, c.energy.good);
-  return selection.observations.every((o) => {
-    switch (o.kind) {
-      case "trend":
-        return trendChoice(c.rateDelta[o.marker]) === o.direction;
-      case "energy":
-        return topEnergy > 0 && c.energy[o.leaning] === topEnergy;
-      case "note_theme":
-        return c.snippetCount > 0;
-      case "supplement_logged":
-        return c.supplementNames.includes(o.name);
+function resolveObservation(o: Observation, c: BriefChoices): ResolvedObservation | null {
+  switch (o.kind) {
+    case "trend": {
+      const rateDelta = c.rateDelta[o.marker];
+      return rateDelta !== null && trendChoice(rateDelta) === o.direction ? { ...o, strength: trendStrength(rateDelta) } : null;
     }
-  });
+    case "energy":
+      return c.energyLeaning !== null && o.leaning === c.energyLeaning ? o : null;
+    case "note_theme":
+      return c.themes.includes(o.theme) ? o : null;
+    case "supplement_logged": {
+      const match = c.supplements.find((s) => s.name === o.name);
+      return match === undefined ? null : { kind: o.kind, display: match.display };
+    }
+  }
+}
+
+/** A selection resolved against the prepared choices: what renderNarrative renders. */
+export interface ResolvedSelection {
+  observations: ResolvedObservation[];
+  closing?: Closing;
+}
+
+/**
+ * Cross-checks a zod-valid selection against the prepared choices, in
+ * TypeScript, and resolves it to the matched elements; null on any mismatch:
+ * a trend direction must match the sign of rateDelta (TREND_EPSILON); an
+ * energy leaning must be the strictly largest bucket (never on a tie); a note
+ * theme must be cued by a snippet; a supplement name must equal an offered
+ * name; no marker, energy, theme or name may be selected twice.
+ */
+export function resolveSelection(selection: BriefSelection, c: BriefChoices): ResolvedSelection | null {
+  const keys = selection.observations.map(selectionKey);
+  if (new Set(keys).size !== keys.length) return null;
+  const observations: ResolvedObservation[] = [];
+  for (const o of selection.observations) {
+    const resolved = resolveObservation(o, c);
+    if (resolved === null) return null;
+    observations.push(resolved);
+  }
+  return selection.closing === undefined ? { observations } : { observations, closing: selection.closing };
 }
 
 /** A rendered narrative and exactly what it states: the numbers and names TypeScript inserted. */
@@ -274,13 +296,14 @@ export interface RenderedNarrative {
 }
 
 /**
- * Renders a cross-checked selection from the reviewed templates (briefText.ts):
- * an optional days-logged opener computed from `stats` (when they are valid and
+ * Renders a resolved selection from the reviewed templates (briefText.ts): an
+ * optional days-logged opener computed from `stats` (when they are valid and
  * at least one day was logged), the observations in the selected order, and
- * the optional closing. Nothing from the LLM is inserted as text: a supplement
- * name is the payload's own name it was matched against.
+ * the optional closing. Nothing from the LLM is inserted as text: a trend's
+ * qualifier comes from the matched rateDelta and a supplement is the matched
+ * choice's display name.
  */
-export function renderNarrative(kind: BriefKind, language: Language, stats: WindowStats | null, selection: BriefSelection): RenderedNarrative {
+export function renderNarrative(kind: BriefKind, language: Language, stats: WindowStats | null, resolved: ResolvedSelection): RenderedNarrative {
   const t = BRIEF_TEMPLATES[language];
   const sentences: string[] = [];
   const numbers = new Set<number>();
@@ -289,11 +312,11 @@ export function renderNarrative(kind: BriefKind, language: Language, stats: Wind
     sentences.push(t.opener[kind](stats.daysLogged, stats.totalDaysInWindow));
     numbers.add(stats.daysLogged).add(stats.totalDaysInWindow);
   }
-  for (const observation of selection.observations) {
+  for (const observation of resolved.observations) {
     sentences.push(renderObservation(observation, language));
-    if (observation.kind === "supplement_logged") names.push(observation.name);
+    if (observation.kind === "supplement_logged") names.push(observation.display);
   }
-  if (selection.closing !== undefined) sentences.push(t.closing[selection.closing]);
+  if (resolved.closing !== undefined) sentences.push(t.closing[resolved.closing]);
   return { text: sentences.join(" "), allowance: { numbers, names } };
 }
 
@@ -312,14 +335,14 @@ const SELECTION_RULES = `
 Input: one JSON object.
 - "stats.rateDelta": for each constitutional marker, how much more often (positive) or less often (negative) it was logged per logged day in the second half of the window than in the first half; null means not enough logs.
 - "stats.energyDistribution": how many days had low, steady or good energy.
-- "choices": every value you may use.
+- "choices": every value you may use; a list may be empty.
 - "noteSnippets": anonymized excerpts of the person's own notes, oldest first ([clinic], [person] and # are redactions).
 You never write sentences: code renders every sentence from your selection. Respond with JSON only:
 {"observations": [1 to 3 items], "closing": optional, one of choices.closings}
 Each observation is exactly one of:
-- {"kind": "trend", "marker": one of choices.markers, "direction": "more_often" | "less_often" | "about_the_same"}. Only for a marker whose rateDelta is not null: "more_often" when rateDelta >= 0.05, "less_often" when rateDelta <= -0.05, otherwise "about_the_same".
-- {"kind": "energy", "leaning": "low" | "steady" | "good"}. Only when some energy was logged; the leaning must be the largest energyDistribution count (any of the tied largest).
-- {"kind": "note_theme", "theme": one of choices.themes}. Only when there are note snippets, for a theme the snippets clearly describe.
+- {"kind": "trend", "marker": one of choices.markers, "direction": "more_often" | "less_often" | "about_the_same"}: "more_often" when rateDelta >= 0.05, "less_often" when rateDelta <= -0.05, otherwise "about_the_same".
+- {"kind": "energy", "leaning": the single value in choices.energyLeanings}: offered only when one energyDistribution count is strictly larger than the other two; on a tie the list is empty, so skip energy.
+- {"kind": "note_theme", "theme": one of choices.themes}: only themes the snippets mention are offered; pick the one the snippets describe best.
 - {"kind": "supplement_logged", "name": one of choices.supplementNames, copied exactly}.
 Never select the same marker, theme or name twice, and add no other fields.
 Themes: ${NOTE_THEMES.map((theme) => `${theme} (${NOTE_THEME_MEANINGS[theme]})`).join("; ")}.
@@ -350,37 +373,43 @@ interface NoteSnippet {
   text: string;
 }
 
-/** Snippet clauses with their own trailing punctuation: sentence, line, comma and semicolon parts. */
-const SNIPPET_CLAUSE = /[^,;，；、.!?。！？\n]+[,;，；、.!?。！？\n]*|[,;，；、.!?。！？\n]+/gu;
 /**
- * Digit + counter tokens ("Day 92", "92일째", "12/3", "3 pouches", "2.5kg"),
+ * Sentences with their own trailing terminators: split only on . ! ? 。 ！ ？
+ * (lines are split before). A "." between two digits ("2.5", "12.3") is not a
+ * terminator, so a number never splits a sentence in two.
+ */
+const SNIPPET_SENTENCE = /(?:[^.!?。！？]|(?<=\p{Nd})\.(?=\p{Nd}))+[.!?。！？]*|[.!?。！？]+/gu;
+/**
+ * Digit + counter tokens ("Day 92", "92일째", "12/3", "3 pouches", "2.5kg", "500mg"),
  * in any script's digits: masked with "#" so no count or date in a note
  * reaches the LLM.
  */
 const SNIPPET_NUMBER =
-  /(?:\bday\s*)?\p{Nd}+(?:\s*[./:~-]\s*\p{Nd}+)*(?:\s*(?:일째|일차|번째|일|주|개월|달|번|포|회|차|년|월|시간|시|분|째|살|kg|days?|weeks?|months?|times|pouches?|st|nd|rd|th)(?![a-z]))?/giu;
+  /(?:\bday\s*)?\p{Nd}+(?:\s*[./:~-]\s*\p{Nd}+)*(?:\s*(?:일째|일차|번째|일|주|개월|달|번|포|회|차|년|월|시간|시|분|째|살|kg|mcg|mg|ml|iu|g|days?|weeks?|months?|times|pouches?|st|nd|rd|th)(?![a-z]))?/giu;
 
 /**
- * The LLM-safe part of an already sanitized snippet: clauses that hit the
- * topic-ban, pregnancy or calendar-date rules are dropped, digit + counter
- * tokens are masked, and clauses left without a letter ("Day 92," → "#,") are
- * dropped too. "" when nothing is left.
+ * The LLM-safe part of a raw note, uncapped: each line is sanitizeNote'd and
+ * split into sentences; a sentence that hits the topic-ban, pregnancy or
+ * calendar-date rules is dropped whole; digit + counter tokens are masked;
+ * sentences left without a letter ("Day 92." → "#.") are dropped too. ""
+ * when nothing is left.
  */
-function filterSnippet(text: string): string {
-  const probe = (clause: string) => clause.normalize("NFKC").replace(/\p{Cf}/gu, "");
-  return (text.match(SNIPPET_CLAUSE) ?? [])
-    .filter((clause) => !SNIPPET_BANNED.some((re) => re.test(probe(clause))))
-    .map((clause) => clause.replace(SNIPPET_NUMBER, "#"))
-    .filter((clause) => /\p{L}/u.test(clause))
-    .join("")
-    .trim();
+function filterNote(rawNote: string, ctx: ScrubContext): string {
+  const probe = (sentence: string) => sentence.normalize("NFKC").replace(/\p{Cf}/gu, "");
+  return rawNote
+    .split(/\r\n|[\n\r\u2028\u2029]/u)
+    .flatMap((line) => sanitizeNote(line, ctx).match(SNIPPET_SENTENCE) ?? [])
+    .filter((sentence) => !SNIPPET_BANNED.some((re) => re.test(probe(sentence))))
+    .map((sentence) => sentence.replace(SNIPPET_NUMBER, "#").trim())
+    .filter((sentence) => /\p{L}/u.test(sentence))
+    .join(" ");
 }
 
 /**
- * Window notes only, non-empty; newest first, capped per kind; each
- * sanitizeNote'd, filtered (filterSnippet) and re-sanitized to
- * NOTE_SNIPPET_MAX_CHARS on a safe boundary; then oldest first. Ties (same
- * date) order by text, so input order never matters.
+ * Window notes only, non-empty; newest first, capped per kind; each filtered
+ * (filterNote) first, then re-sanitized and capped to NOTE_SNIPPET_MAX_CHARS on
+ * a safe boundary; then oldest first. Ties (same date) order by text, so
+ * input order never matters.
  */
 function selectNoteSnippets(input: PrepareBriefInput): NoteSnippet[] {
   const { stats, ctx } = input;
@@ -390,11 +419,35 @@ function selectNoteSnippets(input: PrepareBriefInput): NoteSnippet[] {
   const picked: NoteSnippet[] = [];
   for (const note of candidates) {
     if (picked.length === NOTE_SNIPPET_LIMITS[input.kind]) break;
-    const filtered = filterSnippet(sanitizeNoteSnippet(note.rawNote, ctx, NOTE_SNIPPET_MAX_CHARS));
+    const filtered = filterNote(note.rawNote, ctx);
     const text = filtered === "" ? "" : sanitizeNoteSnippet(filtered, ctx, NOTE_SNIPPET_MAX_CHARS);
     if (text !== "") picked.push({ date: note.logDate, text });
   }
   return picked.sort((a, b) => compareText(a.date, b.date) || compareText(a.text, b.text));
+}
+
+/** Inner whitespace collapsed, trimmed. */
+const cleanName = (name: string) => name.replace(/\s+/gu, " ").trim();
+/** A display name never carries raw HTML: "<" and ">" are removed. */
+const displayName = (name: string) => cleanName(name.replace(/[<>]/gu, ""));
+
+/**
+ * The supplements the model may select. `name` is the sanitized,
+ * whitespace-collapsed name the LLM sees; `display` is the user's own name
+ * (whitespace-collapsed, without "<" / ">"), the only form ever rendered.
+ * Distinct by `name` (the first display in sorted order wins) and sorted; a
+ * supplement whose rendered sentence fails the guard on its own (a label such
+ * as "Prenatal" or one with a date) is never offered.
+ */
+function supplementChoices(stats: WindowStats, ctx: ScrubContext, kind: BriefKind, language: Language): SupplementChoice[] {
+  const sanitized = sanitizeWindowStats(stats, ctx).supplementDays;
+  const renderable = (display: string) =>
+    guardNarrative(BRIEF_TEMPLATES[language].supplement(display), language, kind, { numbers: new Set<number>(), names: [display] }).ok;
+  const all = stats.supplementDays
+    .map((s, i) => ({ name: cleanName(sanitized[i].name), display: displayName(s.name) }))
+    .filter((s) => s.name !== "" && s.display !== "" && renderable(s.display))
+    .sort((a, b) => compareText(a.name, b.name) || compareText(a.display, b.display));
+  return all.filter((s, i) => i === 0 || all[i - 1].name !== s.name);
 }
 
 /**
@@ -408,39 +461,35 @@ function llmBriefStats(stats: WindowStats, ctx: ScrubContext) {
   return { rateDelta: s.constitutionalTrends.rateDelta, energyDistribution: s.energyDistribution };
 }
 
-/**
- * The only names the model may select: sanitized supplement names, distinct
- * and sorted, whose rendered sentence passes the guard on its own (so a label
- * such as "Prenatal" or one with a date is never offered).
- */
-function llmSupplementNames(stats: WindowStats, ctx: ScrubContext, kind: BriefKind, language: Language): string[] {
-  const names = sanitizeWindowStats(stats, ctx).supplementDays.map((s) => s.name.trim());
-  const renderable = (name: string) =>
-    guardNarrative(BRIEF_TEMPLATES[language].supplement(name), language, kind, { numbers: new Set<number>(), names: [name] }).ok;
-  return [...new Set(names)].filter((name) => name !== "" && renderable(name)).sort(compareText);
-}
-
 /** Pure and deterministic. Throws PiiLeakError if the sanitized payload still fails assertNoPii. */
 export function prepareBrief(input: PrepareBriefInput): PreparedBrief {
   const { kind, language, lookbackDays, stats, ctx } = input;
   const noteSnippets = selectNoteSnippets(input);
+  const llmStats = llmBriefStats(stats, ctx);
+  const snippetTexts = noteSnippets.map((n) => n.text);
+  const choices: BriefChoices = {
+    rateDelta: llmStats.rateDelta,
+    energyLeaning: energyLeaning(llmStats.energyDistribution),
+    themes: cuedThemes(snippetTexts),
+    supplements: supplementChoices(stats, ctx, kind, language),
+  };
   const payload = toSanitizedLlmPayload(
     {
       task: kind === "weekly_reflection" ? "weekly_brief" : "clinic_brief",
       kind,
       language,
       promptVersion: BRIEF_PROMPT_VERSION,
-      stats: llmBriefStats(stats, ctx),
+      stats: llmStats,
       choices: {
-        markers: [...TREND_MARKERS],
+        markers: knownMarkers(choices),
         directions: [...TREND_DIRECTIONS],
-        energyLeanings: [...ENERGY_LEANINGS],
-        themes: [...NOTE_THEMES],
-        supplementNames: llmSupplementNames(stats, ctx, kind, language),
+        energyLeanings: choices.energyLeaning === null ? [] : [choices.energyLeaning],
+        themes: choices.themes,
+        supplementNames: choices.supplements.map((s) => s.name),
         closings: [...CLOSINGS],
       },
       // Text only, oldest first: the snippet dates stay on the server.
-      noteSnippets: noteSnippets.map((n) => n.text),
+      noteSnippets: snippetTexts,
     },
     ctx,
   );
@@ -448,7 +497,7 @@ export function prepareBrief(input: PrepareBriefInput): PreparedBrief {
   const inputDigest = createHash("sha256")
     .update(canonicalJson({ promptVersion: BRIEF_PROMPT_VERSION, kind, language, lookbackDays, stats, noteSnippets }))
     .digest("hex");
-  return { kind, language, lookbackDays, headerMd, payload, inputDigest, stats: structuredClone(stats) };
+  return { kind, language, lookbackDays, headerMd, payload, choices, inputDigest, stats: structuredClone(stats) };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1505,37 +1554,36 @@ function fallbackContent(prepared: PreparedBrief): string {
  * - an LlmFailureReason: timeout, provider error, invalid JSON, zod schema
  *   mismatch, PII block or invalid env;
  * - "invalid_output" also when a zod-valid selection fails the cross-check
- *   against the payload (selectionMatchesPayload);
+ *   against the prepared choices (resolveSelection);
  * - "guard_rejected": the rendered text failed the guard backstop.
  */
 export async function runBrief(prepared: PreparedBrief, provider?: LlmProvider): Promise<BriefRunResult> {
   const { kind, language } = prepared;
-  // null only for a hand-built payload: the provider call still runs (callLlmJson
-  // re-checks the brand) and any selection then fails the cross-check.
-  const choices = briefChoices(prepared.payload);
   let reason: BriefFallbackReason;
-  if (choices !== null && !hasAnyChoice(choices)) {
-    reason = "no_observations";
-  } else {
-    try {
+  try {
+    const { choices } = prepared;
+    if (!hasAnyChoice(choices)) {
+      reason = "no_observations";
+    } else {
       const result = await callLlmJson(
         {
           task: kind === "weekly_reflection" ? "weekly_brief" : "clinic_brief",
           system: BRIEF_SYSTEM_PROMPTS[kind][language],
           payload: prepared.payload,
-          jsonSchema: BRIEF_JSON_SCHEMA,
+          jsonSchema: briefJsonSchemaFor(choices),
           timeoutMs: getLlmEnv().LLM_TIMEOUT_BRIEF_MS,
         },
         BriefSelectionSchema,
         provider,
       );
+      const resolved = result.ok ? resolveSelection(result.data, choices) : null;
       if (!result.ok) {
         reason = result.reason;
-      } else if (choices === null || !selectionMatchesPayload(result.data, choices)) {
+      } else if (resolved === null) {
         reason = "invalid_output";
       } else {
         const stats = WindowStatsSchema.safeParse(prepared.stats).success ? prepared.stats : null;
-        const rendered = renderNarrative(kind, language, stats, result.data);
+        const rendered = renderNarrative(kind, language, stats, resolved);
         if (guardNarrative(rendered.text, language, kind, rendered.allowance, RENDERED_WEEKLY_MAX_SENTENCES).ok) {
           return {
             contentMd: composeBrief(kind, language, prepared.headerMd, rendered.text),
@@ -1546,10 +1594,10 @@ export async function runBrief(prepared: PreparedBrief, provider?: LlmProvider):
         }
         reason = "guard_rejected";
       }
-    } catch (err) {
-      // getLlmEnv throws EnvError on an invalid LLM env; anything else is a malformed PreparedBrief.
-      reason = err instanceof EnvError ? "not_configured" : "provider_error";
     }
+  } catch (err) {
+    // getLlmEnv throws EnvError on an invalid LLM env; anything else is a malformed PreparedBrief.
+    reason = err instanceof EnvError ? "not_configured" : "provider_error";
   }
   return { contentMd: fallbackContent(prepared), modelUsed: FALLBACK_MODEL_USED, fallback: true, fallbackReason: reason };
 }

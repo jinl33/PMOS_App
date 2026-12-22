@@ -76,11 +76,15 @@ export const TREND_MARKER_PHRASES: Record<Language, Record<TrendMarker, string>>
 //
 // The LLM only SELECTS from the enums below; every user-visible sentence is
 // one of these reviewed templates. Nothing the model returns is ever
-// inserted as text: a supplement name is rendered only after it was matched
-// against the payload's own (sanitized) names.
+// inserted as text: each selection is resolved against the prepared choices
+// (generateBrief's resolveSelection), and the resolved element is rendered.
 
 export const TREND_DIRECTIONS = ["more_often", "less_often", "about_the_same"] as const;
 export type TrendChoice = (typeof TREND_DIRECTIONS)[number];
+
+/** |rateDelta| at or above this reads as a clear change (no "a little" / "조금" softener). */
+export const TREND_CLEAR = 0.25;
+export type TrendStrength = "slight" | "clear";
 
 export const ENERGY_LEANINGS = ["low", "steady", "good"] as const;
 export type EnergyLeaning = (typeof ENERGY_LEANINGS)[number];
@@ -120,9 +124,44 @@ export const NOTE_THEME_MEANINGS: Record<NoteTheme, string> = {
   everyday_moments: "everyday moments that fit no other theme",
 };
 
-export const CLOSINGS = ["thank_you", "gentle_pace", "be_gentle"] as const;
+/**
+ * Deterministic cue words (Korean, English, mixed) for each theme, matched on
+ * the filtered, sanitized snippets. A theme is offered (and accepted) only
+ * when at least one snippet contains one of its cues; everyday_moments needs
+ * any snippet at all. Shared by prepareBrief and the mock provider.
+ */
+export const NOTE_THEME_CUES: Record<Exclude<NoteTheme, "everyday_moments">, RegExp> = {
+  restful_sleep: /푹\s?(?:잤|잠|자)|숙면|잘\s?잤|꿀잠|slept\s+(?:well|great|deeply|soundly)|restful|deep\s+sleep|good\s+(?:sleep|night)/iu,
+  lighter_sleep:
+    /잠[을이]?\s?(?:설|못|안\s?(?:와|옴|왔)|얕)|못\s?잤|선잠|뒤척|깼|slept\s+(?:badly|poorly|lightly)|restless|woke\s+up|light\s+sleep|could(?:n['’]?t| not)\s+sleep/iu,
+  easier_digestion: /속[이은]?\s?편|소화[가는]?\s?(?:잘|좋|편)|digestion\s+(?:was\s+|felt\s+)?(?:good|easy|easier|fine|better)|stomach\s+(?:felt\s+)?(?:fine|good|settled|calm)/iu,
+  heavier_digestion: /더부룩|소화[가는]?\s?안|체한|체했|속[이은]?\s?(?:불편|무거|안\s?좋)|bloat|heavy\s+stomach|upset\s+stomach|indigestion/iu,
+  warmer_hands: /손발[이은]?\s?(?:따뜻|따듯|덜\s?차)|warm(?:er)?\s+(?:hands|feet)|(?:hands|feet)\s+(?:were\s+|felt\s+)?warm/iu,
+  colder_hands: /손발[이은]?\s?(?:차[가갑고다]|찼|시려|시렸|얼음)|수족냉증|cold\s+(?:hands|feet)|(?:hands|feet)\s+(?:were\s+|felt\s+)?(?:cold|freezing|icy)/iu,
+  steadier_energy: /컨디션[이은]?\s?(?:좋|괜찮|good|great)|기운[이은]?\s?(?:좋|나|넘)|활기|good\s+energy|energetic|feels?\s+better|felt\s+(?:good|great|better)/iu,
+  lower_energy: /피곤|지침|지쳤|기운[이은]?\s?없|무기력|나른|tired|exhausted|fatigue|drained|low\s+energy|sleepy/iu,
+  calmer_days: /편안|여유|마음[이은]?\s?편|느긋|calm|relaxed|peaceful|easy\s+day/iu,
+  busier_days: /바빴|바쁨|바쁜|바빠|야근|정신\s?없|busy|hectic|long\s+day/iu,
+  warm_meals: /따뜻한\s?(?:식사|밥|국|차|물|음식)|국물|미역국|warm\s+(?:meals?|soup|tea|drinks?|water|food)|soup|ginger\s+tea|hot\s+tea/iu,
+  gentle_movement: /산책|걷기|걸었|요가|스트레칭|필라테스|walk|yoga|stretch|pilates/iu,
+};
+
+/** The themes the snippets support, in NOTE_THEMES order (everyday_moments whenever any snippet exists). */
+export function cuedThemes(snippets: readonly string[]): NoteTheme[] {
+  if (snippets.length === 0) return [];
+  return NOTE_THEMES.filter((theme) => theme === "everyday_moments" || snippets.some((s) => NOTE_THEME_CUES[theme].test(s)));
+}
+
+/** The strictly largest energy bucket; null when no energy was logged or the top is tied. */
+export function energyLeaning(energy: Readonly<Record<EnergyLeaning, number>>): EnergyLeaning | null {
+  const [top, second] = [...ENERGY_LEANINGS].sort((a, b) => energy[b] - energy[a]);
+  return energy[top] > energy[second] ? top : null;
+}
+
+export const CLOSINGS = ["thank_you", "rest_well", "be_gentle"] as const;
 export type Closing = (typeof CLOSINGS)[number];
 
+/** What the LLM returns (zod-validated): selections only, never text. */
 export type Observation =
   | { kind: "trend"; marker: TrendMarker; direction: TrendChoice }
   | { kind: "energy"; leaning: EnergyLeaning }
@@ -134,12 +173,23 @@ export interface BriefSelection {
   closing?: Closing;
 }
 
+/** An observation resolved against the prepared choices: exactly what renders. */
+export type ResolvedObservation =
+  | { kind: "trend"; marker: TrendMarker; direction: TrendChoice; strength: TrendStrength }
+  | { kind: "energy"; leaning: EnergyLeaning }
+  | { kind: "note_theme"; theme: NoteTheme }
+  /** `display`: the user's own supplement name (raw, cleaned), never the LLM string. */
+  | { kind: "supplement_logged"; display: string };
+
 /** The selection's direction for a rateDelta: null when either half had no logged days. */
 export function trendChoice(rateDelta: number | null): TrendChoice | null {
   const direction = trendDirection(rateDelta);
   if (direction === null) return null;
   return direction === "up" ? "more_often" : direction === "down" ? "less_often" : "about_the_same";
 }
+
+/** "slight" below TREND_CLEAR (0.25), "clear" at or above it. */
+export const trendStrength = (rateDelta: number): TrendStrength => (Math.abs(rateDelta) >= TREND_CLEAR ? "clear" : "slight");
 
 /** 이 / 은 after a Hangul syllable with a final consonant, else 가 / 는. Latin endings count as open. */
 function hasFinalConsonant(word: string): boolean {
@@ -149,7 +199,10 @@ function hasFinalConsonant(word: string): boolean {
 export const subjectParticle = (word: string): "이" | "가" => (hasFinalConsonant(word) ? "이" : "가");
 export const topicParticle = (word: string): "은" | "는" => (hasFinalConsonant(word) ? "은" : "는");
 
-/** Reviewed sentence templates. Each passes guardNarrative on its own and in any combination. */
+const EN_MORE_LESS = { more_often: "more", less_often: "less" } as const;
+const KO_MORE_LESS = { more_often: "더 자주", less_often: "덜" } as const;
+
+/** Reviewed sentence templates. Each passes guardNarrative on its own and next to any other. */
 export const BRIEF_TEMPLATES = {
   en: {
     opener: {
@@ -157,15 +210,15 @@ export const BRIEF_TEMPLATES = {
       hanuiwon_visit: (d: number, t: number) => `For this 한의원 visit, your logs cover ${d} of ${t} days.`,
       obgyn_visit: (d: number, t: number) => `For this OB/GYN visit, your logs cover ${d} of ${t} days.`,
     },
-    trend: (marker: TrendMarker, direction: TrendChoice) => {
+    trend: (marker: TrendMarker, direction: TrendChoice, strength: TrendStrength) => {
       const phrase = TREND_MARKER_PHRASES.en[marker];
       if (direction === "about_the_same") return `Across both halves, ${phrase} stayed about the same.`;
-      return `In the second half, ${phrase} showed up a little ${direction === "more_often" ? "more" : "less"} often.`;
+      return `In the second half, ${phrase} showed up ${strength === "slight" ? "a little " : ""}${EN_MORE_LESS[direction]} often.`;
     },
     energy: {
-      steady: "Energy was mostly steady on the days you noted it.",
-      good: "Energy felt mostly good on the days you noted it.",
-      low: "Energy ran a little low on the days you noted it.",
+      steady: "Energy was most often steady on the days you noted it.",
+      good: "Energy was most often good on the days you noted it.",
+      low: "Energy was most often low on the days you noted it.",
     } satisfies Record<EnergyLeaning, string>,
     theme: {
       restful_sleep: "You described some restful nights.",
@@ -182,10 +235,10 @@ export const BRIEF_TEMPLATES = {
       gentle_movement: "You mentioned walks or gentle movement on some days.",
       everyday_moments: "Your notes capture everyday moments too.",
     } satisfies Record<NoteTheme, string>,
-    supplement: (name: string) => `${name} was logged in this window.`,
+    supplement: (name: string) => `In this window, ${name} was logged.`,
     closing: {
       thank_you: "Thanks for sharing how your body felt.",
-      gentle_pace: "Any pace that feels right is enough.",
+      rest_well: "Wishing you restful days.",
       be_gentle: "Be gentle with yourself.",
     } satisfies Record<Closing, string>,
   },
@@ -195,15 +248,15 @@ export const BRIEF_TEMPLATES = {
       hanuiwon_visit: (d: number, t: number) => `이번 한의원 진료를 위해 ${t}일 중 ${d}일의 기록이 모였어요.`,
       obgyn_visit: (d: number, t: number) => `이번 산부인과 진료를 위해 ${t}일 중 ${d}일의 기록이 모였어요.`,
     },
-    trend: (marker: TrendMarker, direction: TrendChoice) => {
+    trend: (marker: TrendMarker, direction: TrendChoice, strength: TrendStrength) => {
       const phrase = TREND_MARKER_PHRASES.ko[marker];
       if (direction === "about_the_same") return `${phrase}${topicParticle(phrase)} 전반부와 후반부가 비슷했어요.`;
-      return `후반부에는 ${phrase}${subjectParticle(phrase)} 조금 ${direction === "more_often" ? "더 자주" : "덜"} 나타났어요.`;
+      return `후반부에는 ${phrase}${subjectParticle(phrase)} ${strength === "slight" ? "조금 " : ""}${KO_MORE_LESS[direction]} 나타났어요.`;
     },
     energy: {
-      steady: "기록한 날의 에너지는 대체로 보통이었어요.",
-      good: "기록한 날의 에너지는 대체로 좋았어요.",
-      low: "기록한 날의 에너지는 조금 낮은 편이었어요.",
+      steady: "기록한 날의 에너지는 '보통'인 날이 가장 많았어요.",
+      good: "기록한 날의 에너지는 '좋음'인 날이 가장 많았어요.",
+      low: "기록한 날의 에너지는 '낮음'인 날이 가장 많았어요.",
     } satisfies Record<EnergyLeaning, string>,
     theme: {
       restful_sleep: "푹 잔 밤이 메모에 담겨 있어요.",
@@ -220,28 +273,27 @@ export const BRIEF_TEMPLATES = {
       gentle_movement: "산책이나 가벼운 움직임을 했다는 메모가 있었어요.",
       everyday_moments: "일상의 작은 순간도 메모에 담겨 있어요.",
     } satisfies Record<NoteTheme, string>,
+    // The name is a modifier of 기록 ("Inositol 기록"): no particle follows it.
     supplement: (name: string) => `이번 기간에 ${name} 기록이 있었어요.`,
     closing: {
       thank_you: "몸의 느낌을 나눠 주셔서 고마워요.",
-      gentle_pace: "지금의 속도면 충분해요.",
+      rest_well: "편안한 날들 보내세요.",
       be_gentle: "스스로에게 다정하게 대해 주세요.",
     } satisfies Record<Closing, string>,
   },
 } as const;
 
-export type BriefTemplateKind = keyof (typeof BRIEF_TEMPLATES)["en"]["opener"];
-
-/** Renders one validated observation from the reviewed templates. */
-export function renderObservation(observation: Observation, language: Language): string {
+/** Renders one resolved observation from the reviewed templates. */
+export function renderObservation(observation: ResolvedObservation, language: Language): string {
   const t = BRIEF_TEMPLATES[language];
   switch (observation.kind) {
     case "trend":
-      return t.trend(observation.marker, observation.direction);
+      return t.trend(observation.marker, observation.direction, observation.strength);
     case "energy":
       return t.energy[observation.leaning];
     case "note_theme":
       return t.theme[observation.theme];
     case "supplement_logged":
-      return t.supplement(observation.name);
+      return t.supplement(observation.display);
   }
 }

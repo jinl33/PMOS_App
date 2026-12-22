@@ -11,16 +11,17 @@
  *
  * weekly_brief / clinic_brief: a structured selection (SPEC §5.2, v5), never
  * text: up to three observations derived deterministically from the payload
- * (the first moved marker, the calm-tie energy leaning, a snippet theme, the
- * first supplement name; the order depends on the brief kind) that pass
- * generateBrief's cross-check, plus a closing. TypeScript renders the text.
+ * (the first moved marker, the energy leaning when one bucket is strictly
+ * largest, the first offered specific theme, the first supplement name; the
+ * order depends on the brief kind) that pass generateBrief's cross-check, plus
+ * a closing. TypeScript renders the text.
  *
  * Unknown tasks or malformed payloads yield `{}`, which fails schema
  * validation (invalid_output), as a confused real model would.
  */
 import { z } from "zod";
 import type { ParsedNote } from "../domain/types";
-import { TREND_MARKERS, trendChoice, type BriefSelection, type Closing, type NoteTheme, type Observation } from "./briefText";
+import { energyLeaning, NOTE_THEMES, TREND_MARKERS, trendChoice, type BriefSelection, type Closing, type Observation } from "./briefText";
 import type { LlmJsonRequest, LlmProvider } from "./provider";
 
 export const MOCK_MODEL = "mock-v1";
@@ -212,26 +213,9 @@ const MockBriefPayloadSchema = z.object({
       pelvicTwinge: NullableRate,
     }),
   }),
-  choices: z.object({ supplementNames: z.array(z.string()) }),
-  noteSnippets: z.array(z.string()),
+  choices: z.object({ themes: z.array(z.enum(NOTE_THEMES)), supplementNames: z.array(z.string()) }),
 });
 type MockBriefPayload = z.infer<typeof MockBriefPayloadSchema>;
-
-/** Theme cues in sanitized snippets (Korean, English, mixed); the first rule that matches any snippet wins. */
-const THEME_CUES: ReadonlyArray<readonly [RegExp, NoteTheme]> = [
-  [/푹\s?잤|숙면|잘\s?잤|slept\s+well|restful|deep\s+sleep/iu, "restful_sleep"],
-  [/잠[을이]?\s?(?:설|못|안\s?와)|못\s?잤|뒤척|깼|slept\s+(?:badly|poorly)|restless/iu, "lighter_sleep"],
-  [/속\s?편|소화\s?(?:잘|좋|편)|digestion\s+(?:good|easy|fine)/iu, "easier_digestion"],
-  [/더부룩|소화\s?안|체한|bloat/iu, "heavier_digestion"],
-  [/손발[이은]?\s?따뜻|warm\s+hands/iu, "warmer_hands"],
-  [/손발[이은]?\s?(?:차|찼|시려)|수족냉증|cold\s+hands/iu, "colder_hands"],
-  [/피곤|지침|기운\s?없|tired|exhausted|fatigue/iu, "lower_energy"],
-  [/컨디션\s?좋|기운\s?(?:좋|나)|good\s+energy|energetic/iu, "steadier_energy"],
-  [/바빴|바쁨|바쁜|야근|busy/iu, "busier_days"],
-  [/산책|걷기|요가|스트레칭|walk|yoga|stretch/iu, "gentle_movement"],
-  [/따뜻한\s?(?:식사|밥|국|차|물)|warm\s+(?:meal|soup|tea|drink)/iu, "warm_meals"],
-  [/편안|여유|calm|relaxed/iu, "calmer_days"],
-];
 
 /** Observation preference per kind (the first MAX of the available ones are selected). */
 const MOCK_ORDER: Record<MockBriefPayload["kind"], ReadonlyArray<Observation["kind"]>> = {
@@ -241,7 +225,7 @@ const MOCK_ORDER: Record<MockBriefPayload["kind"], ReadonlyArray<Observation["ki
 };
 
 function mockObservation(kind: Observation["kind"], payload: MockBriefPayload): Observation | null {
-  const { stats, choices, noteSnippets } = payload;
+  const { stats, choices } = payload;
   switch (kind) {
     case "trend": {
       // The first marker that moved; otherwise the first one that held steady.
@@ -252,15 +236,14 @@ function mockObservation(kind: Observation["kind"], payload: MockBriefPayload): 
       return known.find((o) => o.direction !== "about_the_same") ?? known[0] ?? null;
     }
     case "energy": {
-      const { low, steady, good } = stats.energyDistribution;
-      if (low + steady + good === 0) return null;
-      // Ties resolve toward the calmer reading: steady, then good, then low.
-      return { kind, leaning: steady >= good && steady >= low ? "steady" : good >= low ? "good" : "low" };
+      // Only a strict, unique top bucket; a tie skips energy.
+      const leaning = energyLeaning(stats.energyDistribution);
+      return leaning === null ? null : { kind, leaning };
     }
     case "note_theme": {
-      if (noteSnippets.length === 0) return null;
-      const cue = THEME_CUES.find(([re]) => noteSnippets.some((snippet) => re.test(snippet)));
-      return { kind, theme: cue === undefined ? "everyday_moments" : cue[1] };
+      // The first specific cued theme; everyday_moments only when nothing else is cued.
+      const theme = choices.themes.find((t) => t !== "everyday_moments") ?? choices.themes[0];
+      return theme === undefined ? null : { kind, theme };
     }
     case "supplement_logged": {
       const [name] = choices.supplementNames;
@@ -285,7 +268,7 @@ export function mockBriefSelection(rawPayload: unknown): BriefSelection | null {
     .filter((o): o is Observation => o !== null)
     .slice(0, 3);
   const energy = observations.find((o) => o.kind === "energy");
-  const closing: Closing = energy === undefined ? "thank_you" : energy.leaning === "low" ? "be_gentle" : "gentle_pace";
+  const closing: Closing = energy === undefined ? "thank_you" : energy.leaning === "low" ? "be_gentle" : "rest_well";
   return { observations, closing };
 }
 
