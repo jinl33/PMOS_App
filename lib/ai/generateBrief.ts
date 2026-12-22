@@ -606,11 +606,11 @@ const GUARD_RULES: ReadonlyArray<readonly [string, RegExp]> = [
   /* Guilt, pressure, "late", streaks. */
   [
     "guilt",
-    /should\s+have|\bfail(?:ed|ure|ing|s)?\b|\bmissed\b|\blazy\b|\bforg(?:ot|otten)\b|\blate\b(?![-\s]+(?:in|at|night|evening|afternoon|morning))|\boverdue\b|\bbehind\b|\bskip(?:ped|ping|s)?\b|\b(?:did|do|does|have|has|had|was|were)(?:\s+not|n['’]t)\s+(?:take|log|record|drink|check\s+in|manage|keep\s+up)\b|\bonly\s+(?:logged|checked|took|recorded|managed|noted)\b|\b(?:more|be|stay|staying|less)\s+consistent\b|\binconsisten\w*|\bstreaks?\b|\bin\s+a\s+row\b|\bconsecutive\b/iu,
+    /should\s+have|\bfail(?:ed|ure|ing|s)?\b|\bmiss(?:ed|es|ing)?\b|\blazy\b|\bforg(?:et\w*|ot|otten)\b|\bremember\w*|\bremind\w*|\boff[-\s]+track\b|\bslip(?:s|ped|ping|ups?)?\b|\blaps(?:e|es|ed|ing)\b|\bf[ae]ll(?:s|ing|en)?\s+(?:short|behind)\b|\blate\b(?![-\s]+(?:in|at|night|evening|afternoon|morning))|\boverdue\b|\bbehind\b|\bskip(?:ped|ping|s)?\b|\b(?:did|do|does|have|has|had|was|were)(?:\s+not|n['’]t)\s+(?:take|log|record|drink|check\s+in|manage|keep\s+up)\b|\bonly\s+(?:logged|checked|took|recorded|managed|noted)\b|\b(?:more|be|stay|staying|less)\s+consistent\b|\binconsisten\w*|\bstreaks?\b|\bin\s+a\s+row\b|\bconsecutive\b/iu,
   ],
   [
     "guilt",
-    /놓(?:치|친|쳤|칠)|실패|게을|빼먹|잊어버|늦어|늦었|늦춰|(?:생리|월경|주기|기록|복용)[^.!?\n]{0,10}?늦|거르|걸렀|걸러|깜빡|(?<![가-힣])(?:안|못)\s*(?:드신|드셨|드시|먹|챙기|챙긴|챙겼|기록)|연속|끊겼|끊긴|끊어졌/u,
+    /놓(?:치|친|쳤|칠)|실패|게을|빼먹|까먹|잊어버|잊지\s*마|잊(?:으셨|으신|으시|었)|소홀|늦어|늦었|늦춰|(?:생리|월경|주기|기록|복용)[^.!?\n]{0,10}?늦|거르|걸렀|걸러|깜빡|(?<![가-힣])(?:안|못)\s*(?:드신|드셨|드시|먹|챙기|챙긴|챙겼|기록)|연속|끊겼|끊긴|끊어졌/u,
   ],
   ["alarm", /\bconcern\w*|\bworr\w*|\balarm\w*|\burgen\w*|\bdanger\w*|걱정|위험|우려|심각/iu],
   ["markdown_structure", /^\s*(?:#{1,6}\s|\|)/mu],

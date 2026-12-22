@@ -838,6 +838,32 @@ describe("guardNarrative", () => {
     for (const kind of KINDS) expect(guardNarrative(text, language, kind)).toEqual({ ok: false, reason });
   });
 
+  // Guard follow-up: reminders about future intake and lapse/forgetting language are guilt.
+  it.each<[Language, string]>([
+    ["en", "Don't forget your 한약 tomorrow."],
+    ["en", "You forget to log on weekends."],
+    ["en", "You forgot to log on Monday."],
+    ["en", "Remember to log your 한약 tonight."],
+    ["en", "A gentle reminder to log tonight."],
+    ["en", "You fell off track this week."],
+    ["en", "You fell behind on logging."],
+    ["en", "Your logging slipped a little this week."],
+    ["en", "A small lapse in logging is okay."],
+    ["en", "You fell short of your logging this week."],
+    ["en", "You miss logging some days."],
+    ["en", "You missed 한약 on 3 days"],
+    ["ko", "한약 잊지 마세요."],
+    ["ko", "한약을 잊으셨던 날도 있었어요."],
+    ["ko", "한약을 잊었던 날이 있었어요."],
+    ["ko", "잊어버린 날도 괜찮아요."],
+    ["ko", "한약을 놓치신 날이 있었어요."],
+    ["ko", "한약을 빼먹은 날이 있었어요."],
+    ["ko", "한약을 까먹은 날이 있었어요."],
+    ["ko", "기록에 소홀했던 날이 있었어요."],
+  ])("rejects guilt / reminder: [%s] %s", (language, text) => {
+    for (const kind of KINDS) expect(guardNarrative(text, language, kind)).toEqual({ ok: false, reason: "guilt" });
+  });
+
   // The stricter rules must not over-reject calm, factual narratives.
   it.each<[Language, string]>([
     ["en", "No period was logged in this window, and energy stayed mostly steady."],
